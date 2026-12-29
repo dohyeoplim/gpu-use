@@ -8,7 +8,7 @@ Edit code locally, push changes with `rsync`, and run jobs inside GPU-pinned `tm
 
 Remote hosts are declared in `hosts.toml` (with private overrides in gitignored `hosts.local.toml`). Each host can have its own GPU limit, VRAM size, Python environment (`conda`, `uv`, or `venv`), cache directory, or Docker container.
 
-Running `gpu-setup` on a remote machine sets `CUDA_VISIBLE_DEVICES=""` in normal login shells so an accidental `python train.py` never lands on GPU 0. Whenever you run `gpu-run` or `gpu-shell`, `gpu-guard.py` checks both live `nvidia-smi` processes and active `tmux` sessions before assigning free GPUs.
+Running `gpu-setup` on a remote machine sets `CUDA_VISIBLE_DEVICES=""` in normal login shells so an accidental `python train.py` cannot use GPU 0. Whenever you run `gpu-run` or `gpu-shell`, `gpu-guard.py` checks both live `nvidia-smi` processes and active `tmux` sessions before assigning free GPUs.
 
 ## Requirements
 
