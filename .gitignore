@@ -1,0 +1,15 @@
+.DS_Store
+gpu-use.local.env
+hosts.local.toml
+__pycache__/
+*.pyc
+.venv/
+logs/
+outputs/
+checkpoints/
+data/
+datasets/
+*.pt
+*.pth
+*.ckpt
+*.safetensors

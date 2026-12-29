@@ -1,0 +1,30 @@
+[defaults]
+default_host = "server1"
+remote_root = "Development"
+cache_root = "~/cache"
+cpu_threads = 4
+env_type = "conda"
+env_name = ""
+
+[nas]
+enabled = false
+protocol = "sftp"
+rclone_remote = "nas"
+host = ""
+port = 2222
+user = ""
+key_file = "~/.ssh/id_ed25519"
+remote_root = "research"
+
+[hosts.server1]
+enabled = false
+ssh_host = "server1"
+gpu_model = "rtx3090"
+vram_gb = 24
+shared = true
+max_gpus = 2
+cpu_threads = 4
+env_type = "conda"
+env_name = "ml"
+remote_root = "Development"
+cache_root = "~/cache"
