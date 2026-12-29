@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Inspect GPU availability, owners, tmux sessions, and disk space on one or all configured hosts.
+set -euo pipefail
+
+# shellcheck disable=SC1091
+source "$(dirname "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")")/_common.sh"
+
+TARGET_ALIAS="$GPU_HOST_ALIAS"
+ALL_HOSTS=0
+INCLUDE_DISABLED=0
+PASS_ARGS=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --host) TARGET_ALIAS="$2"; shift 2 ;;
+    --all) ALL_HOSTS=1; shift ;;
+    --include-disabled) INCLUDE_DISABLED=1; shift ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: gpu-status [--host <alias|ssh_host>] [--all] [--include-disabled] [--json]
+
+Examples:
+  gpu-status               Inspect default host
+  gpu-status --all         Inspect all enabled hosts in parallel
+  gpu-status --host 5070   Inspect a specific host profile
+EOF
+      exit 0
+      ;;
+    *) PASS_ARGS+=("$1"); shift ;;
+  esac
+done
+
+if [[ "$ALL_HOSTS" -eq 1 ]]; then
+  PY_ARGS=(status-all)
+  if [[ "$INCLUDE_DISABLED" -eq 1 ]]; then
+    PY_ARGS+=(--include-disabled)
+  fi
+  if [[ "${#PASS_ARGS[@]}" -gt 0 ]]; then
+    for a in "${PASS_ARGS[@]}"; do
+      [[ "$a" == "--json" ]] && PY_ARGS+=(--json)
+    done
+  fi
+  exec env GPU_USE_ROOT="$GPU_USE_ROOT" python3 "$GPU_USE_SCRIPTS_DIR/_hosts.py" "${PY_ARGS[@]}"
+fi
+
+gpu_load_host "$TARGET_ALIAS"
+
+REMOTE_ARGS=""
+if [[ "${#PASS_ARGS[@]}" -gt 0 ]]; then
+  for a in "${PASS_ARGS[@]}"; do
+    REMOTE_ARGS+=" $(printf '%q' "$a")"
+  done
+fi
+
+gpu_ssh_remote "GPU_MAX_PER_USER=$(printf '%q' "$GPU_MAX_PER_USER") \$HOME/bin/gpu-status${REMOTE_ARGS}" 0

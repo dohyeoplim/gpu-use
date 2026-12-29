@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Run a command on a remote GPU host inside an isolated GPU-pinned tmux session.
+set -euo pipefail
+
+# shellcheck disable=SC1091
+source "$(dirname "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")")/_common.sh"
+
+TARGET_ALIAS="$GPU_HOST_ALIAS"
+MIN_VRAM=0
+REQ_COUNT=1
+SYNC_DIR=""
+PROJECT_NAME=""
+PUSH_SPEC=""
+EXPLICIT_ENV=0
+EXPLICIT_ENV_TYPE=0
+HAS_WORKDIR=0
+REMOTE_ARGS=()
+CMD_ARGS=()
+
+usage() {
+  cat <<'EOF'
+Usage: gpu-run [local options] [remote gpu-run options] -- <command...>
+
+Local options:
+  --host <alias|auto>            Host alias from hosts.toml, raw SSH host, or 'auto'
+  --min-vram <GB>                Minimum GPU VRAM in GB when using --host auto
+  --sync <local_dir>             Push local_dir to remote before running and cd into it
+  -p, --project <name>           Remote project folder name under ~/$GPU_REMOTE_ROOT
+  --push-on-done <src>:<nas_dst> Push remote path to NAS via rclone on exit 0
+
+Remote options (forwarded to ~/bin/gpu-run):
+  -n <N>                         Auto-select N idle GPUs (default: 1; 0 = CPU-only)
+  -g <ids>                       Explicitly request GPU indices (e.g. -g 6 or -g 6,7)
+  -e <env_name_or_path>          Isolated env name (conda) or venv path (uv/venv)
+  --env-type <conda|uv|venv>     Override host profile virtual environment type
+  -s <session>                   tmux session name
+  -c <remote_dir>                Remote working directory
+  --allow-reuse                  Allow reusing your own occupied GPU
+  --dry-run                      Validate GPU guard without executing
+  -h, --help                     Show this help
+
+Examples:
+  gpu-run --sync . -n 1 -e ml -s eval-v1 -- python eval.py
+  gpu-run --host auto --min-vram 24 --sync . -n 1 --push-on-done outputs:runs/exp1 -- python eval.py
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --host) TARGET_ALIAS="$2"; shift 2 ;;
+    --min-vram) MIN_VRAM="$2"; shift 2 ;;
+    --sync) SYNC_DIR="$2"; shift 2 ;;
+    -p|--project) PROJECT_NAME="$2"; shift 2 ;;
+    --push-on-done) PUSH_SPEC="$2"; shift 2 ;;
+    -c) HAS_WORKDIR=1; REMOTE_ARGS+=(-c "$2"); shift 2 ;;
+    -n) REQ_COUNT="$2"; REMOTE_ARGS+=(-n "$2"); shift 2 ;;
+    -g) REMOTE_ARGS+=(-g "$2"); shift 2 ;;
+    -e) EXPLICIT_ENV=1; REMOTE_ARGS+=(-e "$2"); shift 2 ;;
+    --env-type) EXPLICIT_ENV_TYPE=1; REMOTE_ARGS+=(--env-type "$2"); shift 2 ;;
+    -s) REMOTE_ARGS+=(-s "$2"); shift 2 ;;
+    --allow-reuse|--dry-run) REMOTE_ARGS+=("$1"); shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; CMD_ARGS=("$@"); break ;;
+    *) CMD_ARGS=("$@"); break ;;
+  esac
+done
+
+if [[ "${#CMD_ARGS[@]}" -eq 0 ]]; then
+  echo "[gpu-run] Error: no command specified." >&2
+  usage >&2
+  exit 1
+fi
+
+if [[ "$TARGET_ALIAS" == "auto" ]]; then
+  TARGET_ALIAS="$(GPU_USE_ROOT="$GPU_USE_ROOT" python3 "$GPU_USE_SCRIPTS_DIR/_hosts.py" pick-auto --count "$REQ_COUNT" --min-vram "$MIN_VRAM")"
+  echo "[gpu-run] Auto-selected host: $TARGET_ALIAS"
+fi
+
+gpu_load_host "$TARGET_ALIAS"
+
+if [[ "$EXPLICIT_ENV_TYPE" -eq 0 && -n "${GPU_ENV_TYPE:-}" ]]; then
+  REMOTE_ARGS+=(--env-type "$GPU_ENV_TYPE")
+fi
+if [[ "$EXPLICIT_ENV" -eq 0 && -n "${GPU_ENV_NAME:-}" ]]; then
+  REMOTE_ARGS+=(-e "$GPU_ENV_NAME")
+fi
+
+GIT_REV=""
+GIT_PROBE_DIR="${SYNC_DIR:-$PWD}"
+if git -C "$GIT_PROBE_DIR" rev-parse --short HEAD >/dev/null 2>&1; then
+  GIT_REV="$(git -C "$GIT_PROBE_DIR" rev-parse --short HEAD)"
+fi
+REMOTE_ARGS+=(--host-alias "$GPU_HOST_ALIAS")
+if [[ -n "$GIT_REV" ]]; then
+  REMOTE_ARGS+=(--git-rev "$GIT_REV")
+fi
+
+NAS_JSON="$(GPU_USE_ROOT="$GPU_USE_ROOT" python3 "$GPU_USE_SCRIPTS_DIR/_hosts.py" nas)"
+NAS_ENABLED="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print("1" if d.get("enabled") and d.get("host") else "0")' "$NAS_JSON")"
+NAS_REMOTE="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("rclone_remote","nas"))' "$NAS_JSON")"
+NAS_ROOT="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("remote_root","research"))' "$NAS_JSON")"
+
+if [[ -n "$PUSH_SPEC" ]]; then
+  REMOTE_ARGS+=(--push-on-done "$PUSH_SPEC" --nas-remote "$NAS_REMOTE" --nas-root "$NAS_ROOT")
+elif [[ "$NAS_ENABLED" -eq 1 ]]; then
+  REMOTE_ARGS+=(--nas-remote "$NAS_REMOTE" --nas-root "$NAS_ROOT")
+fi
+
+if [[ -n "$SYNC_DIR" ]]; then
+  ABS_SYNC_DIR="$(cd "$SYNC_DIR" && pwd)"
+  if [[ -z "$PROJECT_NAME" ]]; then
+    PROJECT_NAME="$(basename "$ABS_SYNC_DIR")"
+  fi
+  "$GPU_USE_SCRIPTS_DIR/gpu-sync" --host "$GPU_HOST_ALIAS" push "$ABS_SYNC_DIR" "$PROJECT_NAME"
+fi
+
+if [[ "$HAS_WORKDIR" -eq 0 && -n "$PROJECT_NAME" ]]; then
+  if [[ -n "${GPU_DOCKER_CONTAINER:-}" && -n "${GPU_DOCKER_WORKDIR:-}" ]]; then
+    REMOTE_ARGS+=(-c "$GPU_DOCKER_WORKDIR/$PROJECT_NAME")
+  else
+    REMOTE_HOME="$(gpu_ssh_remote 'printf %s "$HOME"' 0)"
+    REMOTE_ARGS+=(-c "$REMOTE_HOME/$GPU_REMOTE_ROOT/$PROJECT_NAME")
+  fi
+fi
+
+QUOTED_ARGS=""
+for a in "${REMOTE_ARGS[@]}"; do
+  QUOTED_ARGS+=" $(printf '%q' "$a")"
+done
+QUOTED_CMD=""
+for a in "${CMD_ARGS[@]}"; do
+  QUOTED_CMD+=" $(printf '%q' "$a")"
+done
+
+ENV_PREFIX="GPU_MAX_PER_USER=$(printf '%q' "$GPU_MAX_PER_USER") GPU_CPU_THREADS=$(printf '%q' "$GPU_CPU_THREADS") GPU_CACHE_ROOT=$(printf '%q' "$GPU_CACHE_ROOT")"
+gpu_ssh_remote "${ENV_PREFIX} \$HOME/bin/gpu-run${QUOTED_ARGS} --${QUOTED_CMD}" 0

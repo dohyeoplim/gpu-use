@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# Provision or update a remote Linux GPU host cleanly with isolated caches, virtualenvs, and user-space rclone.
+set -euo pipefail
+
+# shellcheck disable=SC1091
+source "$(dirname "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")")/_common.sh"
+
+SKIP_INSTALL=0
+TARGET_ALIAS="$GPU_HOST_ALIAS"
+OVERRIDE_MAX=""
+
+usage() {
+  cat <<'EOF'
+Usage: gpu-setup [options]
+
+Options:
+  --host <alias|ssh_host>   Target host profile or SSH host (default from hosts.toml)
+  --max-gpus <N>            Override per-user GPU hard limit
+  --skip-install            Only deploy remote configs/scripts (skip uv/rclone/Miniforge install)
+  -h, --help                Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --host) TARGET_ALIAS="$2"; shift 2 ;;
+    --max-gpus) OVERRIDE_MAX="$2"; shift 2 ;;
+    --skip-install) SKIP_INSTALL=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "[gpu-setup] Unknown option: $1" >&2; usage >&2; exit 1 ;;
+  esac
+done
+
+gpu_load_host "$TARGET_ALIAS"
+if [[ -n "$OVERRIDE_MAX" ]]; then
+  GPU_MAX_PER_USER="$OVERRIDE_MAX"
+fi
+
+echo "[gpu-setup] Target alias     : $GPU_HOST_ALIAS ($GPU_HOST)"
+echo "[gpu-setup] Per-user GPU cap : $GPU_MAX_PER_USER"
+echo "[gpu-setup] Runtime env      : $GPU_ENV_TYPE (${GPU_ENV_NAME:-default})"
+echo "[gpu-setup] Remote root      : ~/$GPU_REMOTE_ROOT"
+echo "[gpu-setup] Cache root       : $GPU_CACHE_ROOT"
+
+echo "[gpu-setup] 1/4 Preparing isolated directories..."
+gpu_ssh_remote "
+set -euo pipefail
+CACHE_DIR=\"$GPU_CACHE_ROOT\"
+CACHE_DIR=\"\${CACHE_DIR/#\\~/\$HOME}\"
+mkdir -p \"\$HOME/bin\" \"\$HOME/.local/bin\" \"\$HOME/.config/gpu-use\" \
+  \"\$CACHE_DIR/hf/hub\" \"\$CACHE_DIR/torch\" \"\$CACHE_DIR/pip\" \
+  \"\$CACHE_DIR/uv\" \"\$CACHE_DIR/triton\" \"\$CACHE_DIR/wandb\" \"\$CACHE_DIR/tmp\" \
+  \"\$HOME/logs\" \"\$HOME/$GPU_REMOTE_ROOT\"
+chmod 700 \"\$HOME/bin\" \"\$HOME/.config/gpu-use\" \"\$HOME/logs\" 2>/dev/null || true
+"
+
+echo "[gpu-setup] 2/4 Deploying remote/bin and remote/config..."
+if [[ -n "${GPU_DOCKER_CONTAINER:-}" ]]; then
+  tar -C "$GPU_USE_ROOT/remote/bin" -cf - . | gpu_ssh_remote 'tar -C "$HOME/bin" -xf - && chmod u+x "$HOME/bin/"*'
+  tar -C "$GPU_USE_ROOT/remote/config" -cf - . | gpu_ssh_remote 'tar -C "$HOME/.config/gpu-use" -xf -'
+else
+  rsync -az -e "$GPU_RSYNC_SSH" --chmod=Du=rwx,Dgo=,Fu=rwx,Fgo= "$GPU_USE_ROOT/remote/bin/" "$GPU_HOST:~/bin/"
+  rsync -az -e "$GPU_RSYNC_SSH" --chmod=Du=rwx,Dgo=,Fu=rw,Fgo= "$GPU_USE_ROOT/remote/config/" "$GPU_HOST:~/.config/gpu-use/"
+fi
+
+if [[ "$SKIP_INSTALL" -eq 0 ]]; then
+  echo "[gpu-setup] 3/4 Installing isolated user-space tools (uv, rclone, and conda if env_type=conda)..."
+  gpu_ssh_remote "
+set -euo pipefail
+ARCH=\"\$(uname -m)\"
+CACHE_DIR=\"$GPU_CACHE_ROOT\"
+CACHE_DIR=\"\${CACHE_DIR/#\\~/\$HOME}\"
+mkdir -p \"\$CACHE_DIR/tmp\" \"\$HOME/.local/bin\"
+
+if [ \"$GPU_ENV_TYPE\" = \"conda\" ]; then
+  if [ ! -x \"\$HOME/miniforge3/bin/conda\" ]; then
+    echo \"[remote] Installing Miniforge3 for \$ARCH...\"
+    TMP_INSTALLER=\"\$CACHE_DIR/tmp/Miniforge3.sh\"
+    curl -fsSL \"https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-\${ARCH}.sh\" -o \"\$TMP_INSTALLER\"
+    bash \"\$TMP_INSTALLER\" -b -u -p \"\$HOME/miniforge3\"
+    rm -f \"\$TMP_INSTALLER\"
+    \"\$HOME/miniforge3/bin/conda\" config --set auto_activate_base false
+  else
+    echo \"[remote] Miniforge3 already installed.\"
+  fi
+else
+  echo \"[remote] env_type=$GPU_ENV_TYPE -> skipping Miniforge3 to keep host lightweight.\"
+fi
+
+if [ ! -x \"\$HOME/.local/bin/uv\" ] && ! command -v uv >/dev/null 2>&1; then
+  echo \"[remote] Installing uv (user-space)...\"
+  curl -LsSf https://astral.sh/uv/install.sh | env UV_NO_MODIFY_PATH=1 sh
+else
+  echo \"[remote] uv already installed.\"
+fi
+
+if [ ! -x \"\$HOME/.local/bin/rclone\" ] && ! command -v rclone >/dev/null 2>&1; then
+  echo \"[remote] Installing rclone static binary into ~/.local/bin (no sudo)...\"
+  R_ARCH=\"amd64\"
+  [ \"\$ARCH\" = \"aarch64\" ] && R_ARCH=\"arm64\"
+  R_ZIP=\"\$CACHE_DIR/tmp/rclone.zip\"
+  R_DIR=\"\$CACHE_DIR/tmp/rclone_extract\"
+  rm -rf \"\$R_DIR\"
+  curl -fsSL \"https://downloads.rclone.org/rclone-current-linux-\${R_ARCH}.zip\" -o \"\$R_ZIP\"
+  python3 -c \"import zipfile; zipfile.ZipFile('\$R_ZIP').extractall('\$R_DIR')\"
+  BIN_SRC=\"\$(find \"\$R_DIR\" -maxdepth 2 -name rclone -type f | head -n 1)\"
+  install -m 700 \"\$BIN_SRC\" \"\$HOME/.local/bin/rclone\"
+  rm -rf \"\$R_ZIP\" \"\$R_DIR\"
+else
+  echo \"[remote] rclone already installed.\"
+fi
+"
+else
+  echo "[gpu-setup] 3/4 Skipping tool installs (--skip-install)."
+fi
+
+echo "[gpu-setup] 4/4 Wiring ~/.bashrc, ~/.profile, and ~/.tmux.conf..."
+gpu_ssh_remote "GPU_MAX_PER_USER_VAL='$GPU_MAX_PER_USER' GPU_CPU_THREADS_VAL='$GPU_CPU_THREADS' GPU_CACHE_ROOT_VAL='$GPU_CACHE_ROOT' GPU_ENV_TYPE_VAL='$GPU_ENV_TYPE' GPU_DEFAULT_ENV_VAL='$GPU_ENV_NAME' python3 -" <<'PYEOF'
+import os
+import re
+
+home = os.path.expanduser("~")
+max_gpus = os.environ.get("GPU_MAX_PER_USER_VAL", "2")
+cpu_threads = os.environ.get("GPU_CPU_THREADS_VAL", "4")
+cache_root = os.environ.get("GPU_CACHE_ROOT_VAL", "~/cache")
+env_type = os.environ.get("GPU_ENV_TYPE_VAL", "conda")
+default_env = os.environ.get("GPU_DEFAULT_ENV_VAL", "")
+
+def upsert_block(path, start_marker, end_marker, body):
+    content = ""
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            content = f.read()
+    block = f"{start_marker}\n{body.strip()}\n{end_marker}\n"
+    pattern = re.compile(
+        re.escape(start_marker) + r".*?" + re.escape(end_marker) + r"\n?",
+        re.DOTALL,
+    )
+    if pattern.search(content):
+        new_content = pattern.sub(block, content)
+    else:
+        sep = "\n" if content and not content.endswith("\n") else ""
+        new_content = content + sep + block
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(new_content)
+    os.chmod(path, 0o600)
+
+upsert_block(
+    os.path.join(home, ".bashrc"),
+    "# >>> gpu-use >>>",
+    "# <<< gpu-use <<<",
+    f"""if [ -f /etc/bash.bashrc ]; then
+  . /etc/bash.bashrc
+fi
+export GPU_MAX_PER_USER={max_gpus}
+export GPU_CPU_THREADS={cpu_threads}
+export GPU_CACHE_ROOT="{cache_root}"
+export GPU_ENV_TYPE="{env_type}"
+export GPU_DEFAULT_ENV="{default_env}"
+if [ -f "$HOME/.config/gpu-use/bashrc_gpu_use" ]; then
+  . "$HOME/.config/gpu-use/bashrc_gpu_use"
+fi""",
+)
+
+upsert_block(
+    os.path.join(home, ".profile"),
+    "# >>> gpu-use >>>",
+    "# <<< gpu-use <<<",
+    """if [ -n "$BASH_VERSION" ] && [ -f "$HOME/.bashrc" ]; then
+  . "$HOME/.bashrc"
+fi""",
+)
+
+upsert_block(
+    os.path.join(home, ".tmux.conf"),
+    "# >>> gpu-use >>>",
+    "# <<< gpu-use <<<",
+    """if-shell "[ -f ~/.config/gpu-use/tmux.conf ]" "source-file ~/.config/gpu-use/tmux.conf" """,
+)
+print("[remote] Dotfiles updated cleanly.")
+PYEOF
+
+echo "[gpu-setup] Done! Run 'gpu-status --host $GPU_HOST_ALIAS' to inspect."

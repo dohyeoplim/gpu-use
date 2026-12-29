@@ -1,0 +1,265 @@
+#!/usr/bin/env bash
+# Ergonomic log browser, cleaner, grepper, interactive fzf picker, and live follower.
+set -euo pipefail
+
+SELF_PATH="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")"
+# shellcheck disable=SC1091
+source "$(dirname "$SELF_PATH")/_common.sh"
+
+# Internal fast-path used by fzf --preview (reuses private UI ControlMaster socket)
+if [[ "${1:-}" == "--_ui-preview" ]]; then
+  UI_SOCK="$2"
+  GPU_HOST="$3"
+  FNAME="$4"
+  exec ssh -S "$UI_SOCK" "$GPU_HOST" "python3 \$HOME/bin/gpu-logs.py --color -n 60 -- $(printf '%q' "$FNAME")"
+fi
+
+TARGET=""
+TARGET_ALIAS="$GPU_HOST_ALIAS"
+ALL_HOSTS=0
+FOLLOW=0
+ACTIVE=0
+INTERACTIVE=0
+ATTACH=0
+SHOW_ALL=0
+RAW=0
+LINES=""
+GREP_PAT=""
+
+usage() {
+  cat <<'EOF'
+Usage: gpu-logs [options] [target]
+
+Target (optional):
+  ui | pick           Launch interactive fzf browser with live preview (same as -i)
+  <number>            Index from the gpu-logs list (e.g. 1 = latest/running)
+  <keyword>           Matches session or filename (exact -> prefix -> substring)
+  latest              Most recent log
+
+Examples:
+  gpu-logs                  Show numbered overview (RUN/OK/ERR, GPU, last line)
+  gpu-logs -i               Interactive fzf picker (Enter: view, Ctrl-F: follow, Ctrl-T: tmux)
+  gpu-logs ui               Same as gpu-logs -i
+  gpu-logs 1                Show last 40 cleaned lines of log #1
+  gpu-logs 1 -f             Follow log #1 live
+  gpu-logs vmf              Substring match (e.g. matches qa-rec-vmf-3d)
+  gpu-logs -a               Show recent lines of ALL currently running jobs
+  gpu-logs -f               Auto-follow all running jobs (or latest if none)
+  gpu-logs sft -g step      Grep matching lines (e.g. step, loss, Error)
+  gpu-logs 1 -t             Attach directly to that job's tmux session
+
+Options:
+  --host <alias|ssh_host>   Target host profile or SSH host (default from hosts.toml)
+  --all-hosts               Show overview of running/recent jobs across all enabled hosts
+  -n, --lines <N>           Lines to show (default: 40; 20 per job for -a)
+  -f, --follow              Stream live output
+  -a, --active              Inspect all currently running jobs
+  -g, --grep <regex>        Filter lines (case-insensitive regex)
+  -i, --pick                Interactive picker with live preview
+  -t, --attach              Attach to the target's tmux session
+  --all                     Show all logs in ~/logs (not just 15)
+  --raw                     Disable tqdm carriage-return cleanup
+  -h, --help                Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --host) TARGET_ALIAS="$2"; shift 2 ;;
+    --all-hosts) ALL_HOSTS=1; shift ;;
+    -n|--lines) LINES="$2"; shift 2 ;;
+    -f|--follow) FOLLOW=1; shift ;;
+    -a|--active) ACTIVE=1; shift ;;
+    -g|--grep) GREP_PAT="$2"; shift 2 ;;
+    -i|--pick) INTERACTIVE=1; shift ;;
+    -t|--attach) ATTACH=1; shift ;;
+    --all) SHOW_ALL=1; shift ;;
+    --raw) RAW=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    ui|pick|tui)
+      if [[ -z "$TARGET" ]]; then
+        INTERACTIVE=1
+      else
+        echo "[gpu-logs] Unexpected extra argument: $1" >&2
+        exit 1
+      fi
+      shift
+      ;;
+    *)
+      if [[ -z "$TARGET" ]]; then
+        TARGET="$1"
+      else
+        echo "[gpu-logs] Unexpected extra argument: $1" >&2
+        usage >&2
+        exit 1
+      fi
+      shift
+      ;;
+  esac
+done
+
+if [[ "$ALL_HOSTS" -eq 1 ]]; then
+  ALIASES="$(GPU_USE_ROOT="$GPU_USE_ROOT" python3 - <<'PYEOF'
+import os
+from pathlib import Path
+import sys
+sys.path.insert(0, os.path.join(os.environ["GPU_USE_ROOT"], "scripts"))
+import _hosts
+cfg = _hosts.load_config(Path(os.environ["GPU_USE_ROOT"]))
+for a in cfg.get("hosts", {}):
+    h = _hosts.resolve_host(cfg, a)
+    if h["enabled"]:
+        print(a)
+PYEOF
+)"
+  for a in $ALIASES; do
+    echo "==================== HOST: $a ===================="
+    "$SELF_PATH" --host "$a" -a || echo "[$a] unreachable or no active jobs."
+  done
+  exit 0
+fi
+
+gpu_load_host "$TARGET_ALIAS"
+
+run_interactive_ui() {
+  local all_flag=""
+  if [[ "$SHOW_ALL" -eq 1 ]]; then
+    all_flag="--all"
+  fi
+
+  if ! command -v fzf >/dev/null 2>&1; then
+    while true; do
+      ssh "$GPU_HOST" "python3 \$HOME/bin/gpu-logs.py --color $all_flag"
+      printf '\nEnter log # or keyword (append -f to follow, -t for tmux, empty to quit): '
+      read -r reply || break
+      [[ -z "$reply" ]] && break
+      # shellcheck disable=SC2086
+      "$SELF_PATH" --host "$GPU_HOST" $reply || true
+      printf '\nPress Enter to return to list...'
+      read -r _ || break
+    done
+    return 0
+  fi
+
+  # Private temporary SSH multiplex socket scoped strictly to this interactive UI process
+  local ui_sock="/tmp/gpu-logs-ui-$$.sock"
+  cleanup_ui() {
+    ssh -S "$ui_sock" -O exit "$GPU_HOST" >/dev/null 2>&1 || true
+    rm -f "$ui_sock"
+  }
+  trap cleanup_ui EXIT
+
+  echo "[gpu-logs] Connecting to $GPU_HOST..."
+  ssh -MNf -o ControlMaster=yes -o ControlPath="$ui_sock" -o ControlPersist=no "$GPU_HOST"
+
+  local preview_cmd
+  preview_cmd="$(printf '%q' "$SELF_PATH") --_ui-preview $(printf '%q' "$ui_sock") $(printf '%q' "$GPU_HOST") {1}"
+
+  while true; do
+    local list_out
+    list_out="$(ssh -S "$ui_sock" "$GPU_HOST" "python3 \$HOME/bin/gpu-logs.py --picker --color $all_flag")"
+    if [[ -z "$list_out" ]]; then
+      echo "No logs found on $GPU_HOST."
+      break
+    fi
+
+    local sel=""
+    sel="$(printf '%s\n' "$list_out" | fzf \
+      --ansi \
+      --reverse \
+      --delimiter=$'\t' \
+      --with-nth=3.. \
+      --prompt="gpu-logs ($GPU_HOST)> " \
+      --header="Enter: view (less) | Ctrl-F: follow | Ctrl-T: tmux attach | Ctrl-R: refresh | Esc: quit" \
+      --preview="$preview_cmd" \
+      --preview-window="down:55%:wrap:follow" \
+      --expect="ctrl-f,ctrl-t,ctrl-r" \
+      || true)"
+
+    [[ -z "$sel" ]] && break
+
+    local key line fname sess
+    key="$(printf '%s\n' "$sel" | sed -n '1p')"
+    line="$(printf '%s\n' "$sel" | sed -n '2p')"
+
+    if [[ "$key" == "ctrl-r" ]]; then
+      continue
+    fi
+    [[ -z "$line" ]] && break
+
+    fname="$(printf '%s' "$line" | cut -f1)"
+    sess="$(printf '%s' "$line" | cut -f2)"
+
+    case "$key" in
+      ctrl-f)
+        clear || true
+        ssh -t -S "$ui_sock" "$GPU_HOST" "python3 \$HOME/bin/gpu-logs.py --color -n 50 -f -- $(printf '%q' "$fname")" || true
+        ;;
+      ctrl-t)
+        ssh -t -S "$ui_sock" "$GPU_HOST" "tmux attach-session -t $(printf '%q' "$sess")" || {
+          echo "[gpu-logs] tmux session '$sess' is not active. Press Enter to return..."
+          read -r _ || true
+        }
+        ;;
+      *)
+        ssh -S "$ui_sock" "$GPU_HOST" "python3 \$HOME/bin/gpu-logs.py --color -n 500 -- $(printf '%q' "$fname")" | less -R +G || true
+        ;;
+    esac
+  done
+}
+
+# Interactive picker mode (-i / ui / pick)
+if [[ "$INTERACTIVE" -eq 1 ]]; then
+  run_interactive_ui
+  exit 0
+fi
+
+# Direct tmux attach mode (-t)
+if [[ "$ATTACH" -eq 1 ]]; then
+  RESOLVE_CMD='python3 "$HOME/bin/gpu-logs.py" --resolve-session'
+  if [[ -n "$TARGET" ]]; then
+    RESOLVE_CMD+=" $(printf '%q' "$TARGET")"
+  fi
+  SESS="$(ssh "$GPU_HOST" "$RESOLVE_CMD")"
+  echo "[gpu-logs] Attaching to tmux session '$SESS' on $GPU_HOST..."
+  exec ssh -t "$GPU_HOST" "tmux attach-session -t $(printf '%q' "$SESS")"
+fi
+
+PY_ARGS=()
+if [[ -n "$LINES" ]]; then
+  PY_ARGS+=(-n "$LINES")
+fi
+if [[ "$FOLLOW" -eq 1 ]]; then
+  PY_ARGS+=(-f)
+fi
+if [[ "$ACTIVE" -eq 1 ]]; then
+  PY_ARGS+=(-a)
+fi
+if [[ -n "$GREP_PAT" ]]; then
+  PY_ARGS+=(-g "$GREP_PAT")
+fi
+if [[ "$SHOW_ALL" -eq 1 ]]; then
+  PY_ARGS+=(--all)
+fi
+if [[ "$RAW" -eq 1 ]]; then
+  PY_ARGS+=(--raw)
+fi
+if [[ -t 1 ]]; then
+  PY_ARGS+=(--color)
+fi
+if [[ -n "$TARGET" ]]; then
+  PY_ARGS+=("$TARGET")
+fi
+
+QUOTED_ARGS=""
+if [[ "${#PY_ARGS[@]}" -gt 0 ]]; then
+  for a in "${PY_ARGS[@]}"; do
+    QUOTED_ARGS+=" $(printf '%q' "$a")"
+  done
+fi
+
+if [[ "$FOLLOW" -eq 1 ]]; then
+  gpu_ssh_remote "python3 \$HOME/bin/gpu-logs.py${QUOTED_ARGS}" 1
+else
+  gpu_ssh_remote "python3 \$HOME/bin/gpu-logs.py${QUOTED_ARGS}" 0
+fi

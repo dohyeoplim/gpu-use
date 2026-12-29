@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Forward a remote port (TensorBoard, Jupyter, vLLM, etc.) to localhost on Mac.
+set -euo pipefail
+
+# shellcheck disable=SC1091
+source "$(dirname "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")")/_common.sh"
+
+TARGET_ALIAS="$GPU_HOST_ALIAS"
+
+usage() {
+  cat <<'EOF'
+Usage: gpu-tunnel [--host <alias|ssh_host>] <remote_port> [local_port]
+
+Examples:
+  gpu-tunnel 6006           # TensorBoard -> http://127.0.0.1:6006
+  gpu-tunnel --host 5070 8888 8889
+EOF
+}
+
+ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --host) TARGET_ALIAS="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) ARGS+=("$1"); shift ;;
+  esac
+done
+
+if [[ "${#ARGS[@]}" -lt 1 ]]; then
+  usage >&2
+  exit 1
+fi
+
+gpu_load_host "$TARGET_ALIAS"
+
+REMOTE_PORT="${ARGS[0]}"
+LOCAL_PORT="${ARGS[1]:-$REMOTE_PORT}"
+
+echo "[gpu-tunnel] Forwarding $GPU_HOST_ALIAS ($GPU_HOST):127.0.0.1:$REMOTE_PORT -> http://127.0.0.1:$LOCAL_PORT (Ctrl-C to stop)"
+exec gpu_ssh -N -o ExitOnForwardFailure=yes -L "127.0.0.1:${LOCAL_PORT}:127.0.0.1:${REMOTE_PORT}" "$GPU_HOST"

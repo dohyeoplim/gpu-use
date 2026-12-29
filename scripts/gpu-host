@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Inspect and manage TOML host profiles (hosts.toml + gitignored hosts.local.toml).
+set -euo pipefail
+
+# shellcheck disable=SC1091
+source "$(dirname "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")")/_common.sh"
+
+CMD="${1:-list}"
+shift || true
+
+usage() {
+  cat <<'EOF'
+Usage: gpu-host <command> [args]
+
+Commands:
+  list                  List all host profiles from hosts.toml + hosts.local.toml
+  show <alias>          Print resolved JSON profile for a host alias
+  set <alias> [flags]   Create or update [hosts.<alias>] in hosts.local.toml
+  nas                   Print resolved [nas] SFTP configuration
+  init-local            Create gitignored hosts.local.toml (chmod 600) if missing
+  -h, --help            Show this help
+
+Example:
+  gpu-host set cloud --ssh-host 1.2.3.4 --ssh-port 22022 --ssh-user root --vram-gb 80 --max-gpus 1 --env-type uv --ephemeral --enable
+EOF
+}
+
+case "$CMD" in
+  list|ls)
+    GPU_USE_ROOT="$GPU_USE_ROOT" python3 "$GPU_USE_SCRIPTS_DIR/_hosts.py" list
+    ;;
+  show)
+    if [[ $# -lt 1 ]]; then
+      echo "[gpu-host] Usage: gpu-host show <alias>" >&2
+      exit 1
+    fi
+    GPU_USE_ROOT="$GPU_USE_ROOT" python3 "$GPU_USE_SCRIPTS_DIR/_hosts.py" resolve "$1" --json
+    ;;
+  set)
+    if [[ $# -lt 1 ]]; then
+      echo "[gpu-host] Usage: gpu-host set <alias> [--ssh-host ...] [--ssh-port ...] [--vram-gb ...]" >&2
+      exit 1
+    fi
+    GPU_USE_ROOT="$GPU_USE_ROOT" python3 "$GPU_USE_SCRIPTS_DIR/_hosts.py" set-host "$@"
+    ;;
+  nas)
+    GPU_USE_ROOT="$GPU_USE_ROOT" python3 "$GPU_USE_SCRIPTS_DIR/_hosts.py" nas
+    ;;
+  init-local)
+    TARGET="$GPU_USE_ROOT/hosts.local.toml"
+    if [[ -f "$TARGET" ]]; then
+      echo "[gpu-host] Already exists: $TARGET"
+      exit 0
+    fi
+    cat > "$TARGET" <<'EOF'
+# Private host profiles and NAS SFTP settings (gitignored, chmod 600).
+
+[nas]
+enabled = true
+protocol = "sftp"
+rclone_remote = "nas"
+host = "nas.example.com"
+port = 2222
+user = "research"
+key_file = "~/.ssh/id_ed25519"
+remote_root = "research"
+
+# [hosts.desktop]
+# enabled = true
+# ssh_host = "desktop"
+# gpu_model = "rtx5070"
+# vram_gb = 12
+# shared = false
+# max_gpus = 1
+# cpu_threads = 8
+# env_type = "uv"
+# env_name = ".venv"
+# remote_root = "Development"
+# cache_root = "~/.cache/gpu-use"
+EOF
+    chmod 600 "$TARGET"
+    echo "[gpu-host] Created $TARGET (chmod 600). Fill in your NAS DDNS host and user."
+    ;;
+  -h|--help)
+    usage
+    ;;
+  *)
+    echo "[gpu-host] Unknown command: $CMD" >&2
+    usage >&2
+    exit 1
+    ;;
+esac

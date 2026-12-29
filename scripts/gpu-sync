@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Sync code between local Mac and remote GPU server while protecting remote data/checkpoints.
+set -euo pipefail
+
+# shellcheck disable=SC1091
+source "$(dirname "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")")/_common.sh"
+
+TARGET_ALIAS="$GPU_HOST_ALIAS"
+DIRECTION="push"
+LOCAL_DIR=""
+PROJECT_NAME=""
+DRY_RUN=0
+DO_DELETE=0
+
+usage() {
+  cat <<'EOF'
+Usage: gpu-sync [--host <alias|ssh_host>] [push|pull] <local_dir> [remote_project_name] [--dry-run] [--delete]
+
+Examples:
+  gpu-sync push ../my-project                # -> server1:~/Development/my-project/
+  gpu-sync --host desktop push . --dry-run
+  gpu-sync pull ../my-project --dry-run
+
+Protected (never overwritten or deleted by sync):
+  .git/, .venv/, __pycache__/, data/, datasets/, outputs/, checkpoints/,
+  runs/, wandb/, logs/, *.pt, *.pth, *.ckpt, *.safetensors, *.bin, *.tar*, *.zip
+EOF
+}
+
+POS_ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --host) TARGET_ALIAS="$2"; shift 2 ;;
+    --dry-run|-n) DRY_RUN=1; shift ;;
+    --delete) DO_DELETE=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) POS_ARGS+=("$1"); shift ;;
+  esac
+done
+
+if [[ "${#POS_ARGS[@]}" -eq 0 ]]; then
+  usage >&2
+  exit 1
+fi
+
+gpu_load_host "$TARGET_ALIAS"
+
+if [[ "${POS_ARGS[0]}" == "push" || "${POS_ARGS[0]}" == "pull" ]]; then
+  DIRECTION="${POS_ARGS[0]}"
+  LOCAL_DIR="${POS_ARGS[1]:-.}"
+  PROJECT_NAME="${POS_ARGS[2]:-}"
+else
+  LOCAL_DIR="${POS_ARGS[0]}"
+  PROJECT_NAME="${POS_ARGS[1]:-}"
+fi
+
+ABS_LOCAL_DIR="$(cd "$LOCAL_DIR" && pwd)"
+if [[ -z "$PROJECT_NAME" ]]; then
+  PROJECT_NAME="$(basename "$ABS_LOCAL_DIR")"
+fi
+
+REMOTE_DEST="$GPU_HOST:~/$GPU_REMOTE_ROOT/$PROJECT_NAME/"
+
+RSYNC_OPTS=(
+  -az
+  -e "$GPU_RSYNC_SSH"
+  --human-readable
+  --info=stats1,progress2
+  --filter='P .git/'
+  --filter='P .venv/'
+  --filter='P data/'
+  --filter='P datasets/'
+  --filter='P outputs/'
+  --filter='P checkpoints/'
+  --filter='P runs/'
+  --filter='P wandb/'
+  --filter='P logs/'
+  --filter='P *.pt'
+  --filter='P *.pth'
+  --filter='P *.ckpt'
+  --filter='P *.safetensors'
+  --filter='P *.bin'
+  --exclude='.DS_Store'
+  --exclude='.git/'
+  --exclude='.venv/'
+  --exclude='__pycache__/'
+  --exclude='*.pyc'
+  --exclude='data/'
+  --exclude='datasets/'
+  --exclude='outputs/'
+  --exclude='checkpoints/'
+  --exclude='runs/'
+  --exclude='wandb/'
+  --exclude='logs/'
+  --exclude='*.pt'
+  --exclude='*.pth'
+  --exclude='*.ckpt'
+  --exclude='*.safetensors'
+  --exclude='*.bin'
+  --exclude='*.tar'
+  --exclude='*.tar.gz'
+  --exclude='*.tgz'
+  --exclude='*.zip'
+)
+
+if [[ -f "$ABS_LOCAL_DIR/.gitignore" ]]; then
+  RSYNC_OPTS+=(--filter=":- $ABS_LOCAL_DIR/.gitignore")
+fi
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  RSYNC_OPTS+=(--dry-run --itemize-changes)
+fi
+if [[ "$DO_DELETE" -eq 1 ]]; then
+  RSYNC_OPTS+=(--delete)
+fi
+
+if [[ "$DIRECTION" == "push" ]]; then
+  gpu_ssh "$GPU_HOST" "mkdir -p \"\$HOME/$GPU_REMOTE_ROOT/$(printf '%q' "$PROJECT_NAME")\""
+  echo "[gpu-sync] PUSH ($GPU_HOST_ALIAS) $ABS_LOCAL_DIR/ -> $REMOTE_DEST"
+  exec rsync "${RSYNC_OPTS[@]}" "$ABS_LOCAL_DIR/" "$REMOTE_DEST"
+else
+  echo "[gpu-sync] PULL ($GPU_HOST_ALIAS) $REMOTE_DEST -> $ABS_LOCAL_DIR/"
+  exec rsync "${RSYNC_OPTS[@]}" "$REMOTE_DEST" "$ABS_LOCAL_DIR/"
+fi
