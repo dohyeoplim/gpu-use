@@ -1,0 +1,316 @@
+#!/usr/bin/env bash
+# NAS SoT artifact/dataset sync and multi-host run ledger via user-space rclone SFTP (zero sudo).
+set -euo pipefail
+
+# shellcheck disable=SC1091
+source "$(dirname "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")")/_common.sh"
+
+TARGET_HOST="local"
+PROJECT_NAME=""
+RAW_PATH=0
+DRY_RUN=0
+USE_PASSWORD=0
+LIMIT=20
+
+usage() {
+  cat <<'EOF'
+Usage: gpu-nas <command> [args] [options]
+
+Commands:
+  setup                           Configure rclone SFTP remote from [nas] in hosts.local.toml
+  ls [nas_subpath]                List files under NAS <remote_root>/[nas_subpath]
+  push <src> <nas_subpath>        Copy local or remote <src> to NAS <remote_root>/<nas_subpath>
+  pull <nas_subpath> <dst>        Copy NAS <remote_root>/<nas_subpath> to local or remote <dst>
+  runs [-n 20]                    Show merged runs.jsonl ledger across all hosts from NAS
+
+Options:
+  --host <local|alias>            Run on local Mac (default) or a remote host profile
+  -p, --project <name>            Remote project name for relative paths (default: basename of $PWD)
+  --raw-path                      Treat remote relative paths as home-relative instead of project-relative
+  --password                      Prompt interactively for SFTP password during setup
+  --dry-run                       Preview transfer without writing
+  -n <N>                          Number of recent runs to show (for 'runs')
+  -h, --help                      Show this help
+
+Examples:
+  gpu-nas setup --host local --password
+  gpu-nas setup --host server1             # reuses obscured local [nas] section with zero re-typing
+  gpu-nas ls
+  gpu-nas push outputs/exp1 runs/my-project --host server1
+  gpu-nas pull datasets/bench.tar.zst data/ --host desktop
+  gpu-nas runs -n 15
+EOF
+}
+
+if [[ $# -lt 1 || "$1" == "-h" || "$1" == "--help" ]]; then
+  usage
+  exit 0
+fi
+
+CMD="$1"
+shift
+
+POS_ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --host) TARGET_HOST="$2"; shift 2 ;;
+    -p|--project) PROJECT_NAME="$2"; shift 2 ;;
+    --raw-path) RAW_PATH=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --password) USE_PASSWORD=1; shift ;;
+    -n) LIMIT="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) POS_ARGS+=("$1"); shift ;;
+  esac
+done
+
+NAS_JSON="$(GPU_USE_ROOT="$GPU_USE_ROOT" python3 "$GPU_USE_SCRIPTS_DIR/_hosts.py" nas)"
+NAS_HOST="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("host",""))' "$NAS_JSON")"
+NAS_PORT="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("port",2222))' "$NAS_JSON")"
+NAS_USER="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("user",""))' "$NAS_JSON")"
+NAS_KEY="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("key_file",""))' "$NAS_JSON")"
+NAS_REMOTE="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("rclone_remote","nas"))' "$NAS_JSON")"
+NAS_ROOT="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("remote_root","research"))' "$NAS_JSON")"
+
+if [[ -z "$NAS_HOST" || -z "$NAS_USER" ]]; then
+  echo "[gpu-nas] Error: [nas] host and user must be set in hosts.local.toml." >&2
+  echo "[gpu-nas] Run 'gpu-host init-local' to create hosts.local.toml." >&2
+  exit 1
+fi
+
+if [[ "$TARGET_HOST" != "local" ]]; then
+  gpu_load_host "$TARGET_HOST"
+fi
+
+_nas_uri() {
+  local sub="${1:-}"
+  sub="${sub#/}"
+  if [[ -n "$sub" ]]; then
+    printf '%s:%s/%s' "$NAS_REMOTE" "$NAS_ROOT" "$sub"
+  else
+    printf '%s:%s' "$NAS_REMOTE" "$NAS_ROOT"
+  fi
+}
+
+_resolve_target_path() {
+  local raw_p="$1"
+  if [[ "$TARGET_HOST" == "local" || "$RAW_PATH" -eq 1 || "$raw_p" == /* || "$raw_p" == "~"* ]]; then
+    printf '%s' "$raw_p"
+    return 0
+  fi
+  local proj="${PROJECT_NAME:-$(basename "$PWD")}"
+  if [[ -n "${GPU_DOCKER_CONTAINER:-}" && -n "${GPU_DOCKER_WORKDIR:-}" ]]; then
+    printf '%s/%s/%s' "$GPU_DOCKER_WORKDIR" "$proj" "$raw_p"
+  else
+    printf '$HOME/%s/%s/%s' "$GPU_REMOTE_ROOT" "$proj" "$raw_p"
+  fi
+}
+
+_run_on_target() {
+  local cmd_str="$1"
+  if [[ "$TARGET_HOST" == "local" ]]; then
+    bash -lc "$cmd_str"
+  else
+    gpu_ssh_remote "export PATH=\"\$HOME/.local/bin:\$HOME/bin:\$PATH\"; $cmd_str" 0
+  fi
+}
+
+case "$CMD" in
+  setup)
+    RAW_PASS=""
+    LOCAL_OBSCURED=""
+    if [[ "$USE_PASSWORD" -eq 1 ]]; then
+      printf 'Enter SFTP password for %s@%s:%s: ' "$NAS_USER" "$NAS_HOST" "$NAS_PORT"
+      read -rs RAW_PASS
+      printf '\n'
+      if [[ -z "$RAW_PASS" ]]; then
+        echo "[gpu-nas] Error: empty password." >&2
+        exit 1
+      fi
+    elif [[ "$TARGET_HOST" != "local" ]]; then
+      # Reuse already-obscured password from local Mac rclone.conf if available.
+      LOCAL_OBSCURED="$(python3 - "$NAS_REMOTE" <<'PYEOF'
+import configparser, sys
+from pathlib import Path
+p = Path.home() / ".config/rclone/rclone.conf"
+if p.exists():
+    cp = configparser.ConfigParser()
+    cp.read(p, encoding="utf-8")
+    sec = sys.argv[1]
+    if sec in cp and cp[sec].get("pass"):
+        print(cp[sec]["pass"])
+PYEOF
+)"
+    fi
+
+    if [[ "$TARGET_HOST" == "local" ]]; then
+      if ! command -v rclone >/dev/null 2>&1; then
+        echo "[gpu-nas] rclone not found on Mac. Install with: brew install rclone" >&2
+        exit 1
+      fi
+      OBSCURED=""
+      if [[ "$USE_PASSWORD" -eq 1 ]]; then
+        OBSCURED="$(printf '%s' "$RAW_PASS" | rclone obscure -)"
+      fi
+      python3 - "$NAS_REMOTE" "$NAS_HOST" "$NAS_PORT" "$NAS_USER" "$NAS_KEY" "$OBSCURED" <<'PYEOF'
+import configparser, os, sys
+from pathlib import Path
+remote, host, port, user, key_file, obscured = sys.argv[1:7]
+cfg_path = Path.home() / ".config/rclone/rclone.conf"
+cfg_path.parent.mkdir(parents=True, exist_ok=True)
+cp = configparser.ConfigParser()
+if cfg_path.exists():
+    cp.read(cfg_path, encoding="utf-8")
+sec = {"type": "sftp", "host": host, "port": str(port), "user": user, "shell_type": "none"}
+if obscured:
+    sec["pass"] = obscured
+elif key_file:
+    sec["key_file"] = key_file
+cp[remote] = sec
+with cfg_path.open("w", encoding="utf-8") as fh:
+    cp.write(fh)
+os.chmod(cfg_path, 0o600)
+print(f"[gpu-nas] Configured local rclone remote '{remote}' in {cfg_path} (chmod 600).")
+PYEOF
+      echo "[gpu-nas] Verifying NAS connection..."
+      rclone lsd "$(_nas_uri "")" || true
+    else
+      echo "[gpu-nas] Provisioning user-space rclone and SFTP config on $GPU_HOST_ALIAS..."
+      gpu_ssh_remote "
+set -euo pipefail
+export PATH=\"\$HOME/.local/bin:\$HOME/bin:\$PATH\"
+mkdir -p \"\$HOME/.local/bin\" \"\$HOME/.config/rclone\" \"\$HOME/cache/tmp\"
+if ! command -v rclone >/dev/null 2>&1; then
+  ARCH=\"\$(uname -m)\"
+  R_ARCH=\"amd64\"
+  [ \"\$ARCH\" = \"aarch64\" ] && R_ARCH=\"arm64\"
+  R_ZIP=\"\$HOME/cache/tmp/rclone.zip\"
+  R_DIR=\"\$HOME/cache/tmp/rclone_extract\"
+  rm -rf \"\$R_DIR\"
+  curl -fsSL \"https://downloads.rclone.org/rclone-current-linux-\${R_ARCH}.zip\" -o \"\$R_ZIP\"
+  python3 -c \"import zipfile; zipfile.ZipFile('\$R_ZIP').extractall('\$R_DIR')\"
+  BIN_SRC=\"\$(find \"\$R_DIR\" -maxdepth 2 -name rclone -type f | head -n 1)\"
+  install -m 700 \"\$BIN_SRC\" \"\$HOME/.local/bin/rclone\"
+  rm -rf \"\$R_ZIP\" \"\$R_DIR\"
+fi
+" 0
+      # Pass secret mode + payload over stdin so credentials never appear in remote args or history.
+      PAYLOAD=""
+      if [[ -n "$RAW_PASS" ]]; then
+        PAYLOAD="RAW:${RAW_PASS}"
+      elif [[ -n "$LOCAL_OBSCURED" ]]; then
+        echo "[gpu-nas] Reusing obscured SFTP credential from local rclone.conf."
+        PAYLOAD="OBS:${LOCAL_OBSCURED}"
+      fi
+      REMOTE_PY='import configparser,os,sys
+from pathlib import Path
+remote,host,port,user,key_file,obscured=sys.argv[1:7]
+cfg_path=Path.home()/".config/rclone/rclone.conf"
+cfg_path.parent.mkdir(parents=True,exist_ok=True)
+cp=configparser.ConfigParser()
+if cfg_path.exists():
+    cp.read(cfg_path,encoding="utf-8")
+sec={"type":"sftp","host":host,"port":str(port),"user":user,"shell_type":"none"}
+if obscured:
+    sec["pass"]=obscured
+elif key_file:
+    sec["key_file"]=key_file
+cp[remote]=sec
+with cfg_path.open("w",encoding="utf-8") as fh:
+    cp.write(fh)
+os.chmod(cfg_path,0o600)
+print(f"[gpu-nas] Configured remote rclone {remote!r} on host (chmod 600).")'
+      printf '%s' "$PAYLOAD" | gpu_ssh "$GPU_HOST" "
+set -euo pipefail
+export PATH=\"\$HOME/.local/bin:\$HOME/bin:\$PATH\"
+IN_VAL=\"\$(cat)\"
+OBSCURED=\"\"
+case \"\$IN_VAL\" in
+  RAW:*) OBSCURED=\"\$(printf '%s' \"\${IN_VAL#RAW:}\" | rclone obscure -)\" ;;
+  OBS:*) OBSCURED=\"\${IN_VAL#OBS:}\" ;;
+esac
+python3 -c $(printf '%q' "$REMOTE_PY") $(printf '%q %q %q %q %q' "$NAS_REMOTE" "$NAS_HOST" "$NAS_PORT" "$NAS_USER" "$NAS_KEY") \"\$OBSCURED\"
+rclone lsd $(printf '%q' "$(_nas_uri "")") || true
+"
+    fi
+    ;;
+
+  ls)
+    SUB="${POS_ARGS[0]:-}"
+    URI="$(_nas_uri "$SUB")"
+    _run_on_target "rclone lsl $(printf '%q' "$URI")"
+    ;;
+
+  push)
+    if [[ "${#POS_ARGS[@]}" -lt 2 ]]; then
+      echo "[gpu-nas] Usage: gpu-nas push <src> <nas_subpath> [--host <local|alias>] [-p <project>] [--dry-run]" >&2
+      exit 1
+    fi
+    SRC_RESOLVED="$(_resolve_target_path "${POS_ARGS[0]}")"
+    URI="$(_nas_uri "${POS_ARGS[1]}")"
+    EXTRA=""
+    [[ "$DRY_RUN" -eq 1 ]] && EXTRA="--dry-run"
+    echo "[gpu-nas] PUSH ($TARGET_HOST) $SRC_RESOLVED -> $URI"
+    _run_on_target "rclone copy \"$SRC_RESOLVED\" $(printf '%q' "$URI") --progress --retries 3 $EXTRA"
+    ;;
+
+  pull)
+    if [[ "${#POS_ARGS[@]}" -lt 2 ]]; then
+      echo "[gpu-nas] Usage: gpu-nas pull <nas_subpath> <dst> [--host <local|alias>] [-p <project>] [--dry-run]" >&2
+      exit 1
+    fi
+    URI="$(_nas_uri "${POS_ARGS[0]}")"
+    DST_RESOLVED="$(_resolve_target_path "${POS_ARGS[1]}")"
+    EXTRA=""
+    [[ "$DRY_RUN" -eq 1 ]] && EXTRA="--dry-run"
+    echo "[gpu-nas] PULL ($TARGET_HOST) $URI -> $DST_RESOLVED"
+    _run_on_target "mkdir -p \"$DST_RESOLVED\" && rclone copy $(printf '%q' "$URI") \"$DST_RESOLVED\" --progress --retries 3 $EXTRA"
+    ;;
+
+  runs)
+    LEDGER_URI="$(_nas_uri "ledger")"
+    TMP_L="$(mktemp -d)"
+    trap 'rm -rf "$TMP_L"' EXIT
+    if [[ "$TARGET_HOST" == "local" ]]; then
+      rclone copy "$LEDGER_URI" "$TMP_L" --include "runs_*.jsonl" --retries 2 >/dev/null 2>&1 || true
+    else
+      gpu_ssh_remote "export PATH=\"\$HOME/.local/bin:\$HOME/bin:\$PATH\"; rclone cat $(printf '%q' "$LEDGER_URI/runs_${GPU_HOST_ALIAS}.jsonl") 2>/dev/null || cat \"\$HOME/logs/runs.jsonl\" 2>/dev/null || true" 0 > "$TMP_L/runs_remote.jsonl"
+    fi
+    python3 - "$TMP_L" "$LIMIT" <<'PYEOF'
+import json, sys
+from pathlib import Path
+
+d = Path(sys.argv[1])
+lim = int(sys.argv[2])
+rows = []
+for fp in sorted(d.glob("runs_*.jsonl")):
+    for line in fp.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            pass
+if not rows:
+    print("No run ledger entries found yet.")
+    sys.exit(0)
+rows.sort(key=lambda r: r.get("started_at", ""))
+print(f"{'STARTED':<19} {'HOST':<12} {'SESSION':<18} {'GPU':<5} {'GIT':<8} {'RC':>3}  COMMAND")
+print("-" * 96)
+for r in rows[-lim:]:
+    st = str(r.get("started_at", ""))[:19].replace("T", " ")
+    print(
+        f"{st:<19} {str(r.get('host',''))[:12]:<12} {str(r.get('session',''))[:18]:<18} "
+        f"{str(r.get('gpus','') or '-'):<5} {str(r.get('git_rev','') or '-')[:8]:<8} "
+        f"{str(r.get('exit_code','')):>3}  {str(r.get('command',''))[:44]}"
+    )
+PYEOF
+    ;;
+
+  *)
+    echo "[gpu-nas] Unknown command: $CMD" >&2
+    usage >&2
+    exit 1
+    ;;
+esac
