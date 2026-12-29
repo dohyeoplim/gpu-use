@@ -2,13 +2,13 @@
 
 CLI wrappers for running ML jobs on remote Linux GPU machines over SSH.
 
-Edit code locally, push changes with `rsync`, and run jobs inside GPU-pinned `tmux` sessions without colliding with other users on shared servers. Works over plain SSH with Python 3.11+ on your local machine and `nvidia-smi` + `tmux` on the remote host (no sudo or background agent required).
+Sync local code with `rsync` and run jobs inside `tmux` sessions bound to free GPUs. Requires Python 3.11+ locally and `nvidia-smi` + `tmux` on each remote host (no sudo or background daemon).
 
 ## How it works
 
-Remote hosts are declared in `hosts.toml` (with private overrides in gitignored `hosts.local.toml`). Each host can have its own GPU limit, VRAM size, Python environment (`conda`, `uv`, or `venv`), cache directory, or Docker container.
+Hosts are configured in `hosts.toml`, with private settings in gitignored `hosts.local.toml`. Each entry sets the host's GPU cap, VRAM, Python environment (`conda`, `uv`, or `venv`), cache directory, and optional Docker container.
 
-Running `gpu-setup` on a remote machine sets `CUDA_VISIBLE_DEVICES=""` in normal login shells so an accidental `python train.py` cannot use GPU 0. Whenever you run `gpu-run` or `gpu-shell`, `gpu-guard.py` checks both live `nvidia-smi` processes and active `tmux` sessions before assigning free GPUs.
+Running `gpu-setup` on a remote host sets `CUDA_VISIBLE_DEVICES=""` in default login shells so an accidental `python train.py` cannot use GPU 0. Before starting a job, `gpu-guard.py` checks both `nvidia-smi` processes and active `tmux` sessions to avoid occupied GPUs and enforce the host's GPU limit.
 
 ## Requirements
 
@@ -23,11 +23,11 @@ cd gpu-use
 ./scripts/install-local-links.sh
 ```
 
-This symlinks the commands into `~/.local/bin`. Add `~/.local/bin` to your `PATH` if it is not already there.
+This symlinks the commands into `~/.local/bin`. Add `~/.local/bin` to your `PATH` if needed.
 
 ## Configuration
 
-Create a private config file (`chmod 600`, gitignored):
+Create a local config file (`chmod 600`, gitignored):
 
 ```bash
 gpu-host init-local
@@ -90,7 +90,7 @@ remote_root = "workspace"
 cache_root = "/workspace/.cache"
 ```
 
-For short-lived cloud instances whose IP and port change each time, you can update a profile directly from the shell:
+You can also add or update a host from the CLI (for example, when a cloud instance gets a new IP or port):
 
 ```bash
 gpu-host set cloud --ssh-host 1.2.3.4 --ssh-port 22022 --ssh-user root \
@@ -99,38 +99,38 @@ gpu-host set cloud --ssh-host 1.2.3.4 --ssh-port 22022 --ssh-user root \
 
 ## Usage
 
-Provision a host once (installs `uv`, `rclone`, `gpu-guard.py`, and Miniforge only when `env_type = "conda"`):
+Set up a remote host once (installs `uv`, `rclone`, `gpu-guard.py`, and Miniforge if `env_type = "conda"`):
 
 ```bash
 gpu-setup --host server1
 ```
 
-Check GPU usage on the default host or across every enabled host:
+Check GPU usage on the default host or across all enabled hosts:
 
 ```bash
 gpu-status
 gpu-status --all
 ```
 
-Sync the current directory and launch a job on a free GPU:
+Sync the current directory and run a job on one free GPU:
 
 ```bash
 gpu-run --sync . -n 1 -s eval-v1 -- python eval.py
 ```
 
-Let `gpu-run` pick an online host with enough free GPUs and VRAM:
+Or pick an available host automatically by VRAM:
 
 ```bash
 gpu-run --host auto --min-vram 24 --sync . -n 1 -s eval-v2 -- python eval.py
 ```
 
-Inspect logs or attach to a session:
+Check logs or attach to a running session:
 
 ```bash
 gpu-logs                  # recent and running jobs on default host
 gpu-logs --all-hosts      # active jobs across all enabled hosts
-gpu-logs 1 -f             # follow job #1 (cleans up tqdm output)
-gpu-logs -i               # interactive fzf picker with live preview
+gpu-logs 1 -f             # follow job #1 (collapses tqdm progress bars)
+gpu-logs -i               # interactive fzf picker with preview
 gpu-logs 1 -t             # attach to tmux session
 ```
 
@@ -142,15 +142,15 @@ gpu-logs 1 -t             # attach to tmux session
 | `gpu-setup` | Set up remote directories, GPU guard, caches, `uv`, `rclone`, and optional Miniforge |
 | `gpu-status` | Show GPU memory, utilization, owners, tmux claims, and disk space (`--all` checks all hosts) |
 | `gpu-sync` | Push/pull code with `rsync` while protecting `data/`, `outputs/`, `checkpoints/`, `.venv/`, and weights |
-| `gpu-run` | Sync code and start a job in a GPU-pinned `tmux` session (`--host auto`, `--min-vram`, `--push-on-done`, `--dry-run`) |
+| `gpu-run` | Sync code and start a job in a `tmux` session (`--host auto`, `--min-vram`, `--push-on-done`, `--dry-run`) |
 | `gpu-logs` | View, grep, follow, or attach to job logs (`-a`, `-f`, `-g`, `-i`, `-t`, `--all-hosts`) |
-| `gpu-shell` | Open an interactive GPU-pinned `tmux` shell |
+| `gpu-shell` | Open an interactive `tmux` shell bound to free GPUs |
 | `gpu-tunnel` | Forward a remote port (TensorBoard, Jupyter, vLLM) to `127.0.0.1` |
 | `gpu-nas` | Sync datasets and outputs with an SFTP NAS via `rclone` and read `runs.jsonl` |
 
 ## NAS Sync and Run Log
 
-`gpu-nas` uses `rclone` over SFTP so it works on shared servers and containers without root mounts. Configure credentials once on your local machine, then copy the obscured config to remote hosts:
+`gpu-nas` uses `rclone` over SFTP so it works on shared servers and containers without root mounts. Set up credentials once locally, then copy the obscured config to remote hosts:
 
 ```bash
 gpu-nas setup --host local --password
@@ -165,23 +165,23 @@ gpu-nas push outputs/exp1 runs/my-project/exp1 --host server1
 gpu-nas pull datasets/bench.tar.zst data/ --host desktop
 ```
 
-Pass `--push-on-done <src>:<nas_subpath>` to `gpu-run` to upload outputs automatically when a job exits with code 0:
+Pass `--push-on-done <src>:<nas_subpath>` to `gpu-run` to upload outputs when a job exits with code 0:
 
 ```bash
 gpu-run --host cloud --sync . -n 1 -s run1 \
   --push-on-done outputs/run1:runs/my-project/run1 -- python train.py
 ```
 
-Each `gpu-run` appends a JSONL entry (timestamp, host, session, GPUs, git SHA, command, exit code) to `~/logs/runs.jsonl` and syncs it to `<nas_root>/ledger/runs_<host>.jsonl`:
+Each `gpu-run` appends a JSONL entry (timestamp, host, session, GPUs, git SHA, command, exit code) to `~/logs/runs.jsonl` and copies it to `<nas_root>/ledger/runs_<host>.jsonl`:
 
 ```bash
 gpu-nas runs -n 20
 ```
 
-## Isolation defaults
+## Defaults
 
-- Packages stay inside each host's configured `conda`, `uv` (`.venv`), or `venv` environment rather than system Python.
-- `HF_HOME`, `TORCH_HOME`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `TRITON_CACHE_DIR`, `WANDB_CACHE_DIR`, and `TMPDIR` point under `cache_root`.
+- Dependencies run inside each host's configured `conda`, `uv` (`.venv`), or `venv` environment instead of system Python.
+- `HF_HOME`, `TORCH_HOME`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `TRITON_CACHE_DIR`, `WANDB_CACHE_DIR`, and `TMPDIR` are placed under `cache_root`.
 - `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, and `NUMEXPR_NUM_THREADS` are capped by `cpu_threads`, and `TOKENIZERS_PARALLELISM` is set to `false`.
 - `gpu-sync` excludes and protects `.git/`, `.venv/`, `data/`, `datasets/`, `outputs/`, `checkpoints/`, `runs/`, `wandb/`, `logs/`, and weight/archive files.
 
