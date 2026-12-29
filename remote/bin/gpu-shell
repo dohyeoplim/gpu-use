@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Launch or attach to an isolated GPU-pinned tmux shell on the server.
+set -euo pipefail
+
+COUNT=""
+GPUS=""
+CONDA_ENV=""
+SESSION=""
+WORKDIR="$PWD"
+ALLOW_REUSE=0
+DRY_RUN=0
+
+usage() {
+  cat <<'EOF'
+Usage: gpu-shell [options]
+
+Options:
+  -n <0|1|2>       Auto-select N idle GPUs (default: 1 if -g omitted; 0 = CPU-only)
+  -g <ids>         Explicitly request GPU indices (e.g. -g 6 or -g 6,7)
+  -e <conda_env>   Auto-activate conda environment inside this tmux session
+  -s <session>     tmux session name (attaches if already exists)
+  -c <dir>         Working directory (default: current directory)
+  --allow-reuse    Allow binding a GPU already occupied exclusively by yourself
+  --dry-run        Validate GPU guard and print plan without creating session
+  -h, --help       Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -n) COUNT="$2"; shift 2 ;;
+    -g) GPUS="$2"; shift 2 ;;
+    -e) CONDA_ENV="$2"; shift 2 ;;
+    -s) SESSION="$2"; shift 2 ;;
+    -c) WORKDIR="$2"; shift 2 ;;
+    --allow-reuse) ALLOW_REUSE=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "[gpu-shell] Unknown option: $1" >&2; usage >&2; exit 1 ;;
+  esac
+done
+
+if [[ -n "$COUNT" && -n "$GPUS" ]]; then
+  echo "[gpu-shell] Cannot specify both -n and -g." >&2
+  exit 1
+fi
+
+# If an existing session name was requested, attach directly without double-claiming GPUs.
+if [[ -n "$SESSION" ]] && tmux has-session -t "$SESSION" 2>/dev/null; then
+  echo "[gpu-shell] Session '$SESSION' already exists; attaching..."
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    exit 0
+  fi
+  if [[ -n "${TMUX:-}" ]]; then
+    exec tmux switch-client -t "$SESSION"
+  else
+    exec tmux attach-session -t "$SESSION"
+  fi
+fi
+
+SEL_ARGS=(select)
+if [[ -n "$GPUS" ]]; then
+  SEL_ARGS+=(--gpus "$GPUS")
+else
+  SEL_ARGS+=(--count "${COUNT:-1}")
+fi
+if [[ "$ALLOW_REUSE" -eq 1 ]]; then
+  SEL_ARGS+=(--allow-reuse)
+fi
+
+SELECTED_GPUS="$(python3 "$HOME/bin/gpu-guard.py" "${SEL_ARGS[@]}")"
+
+if [[ -z "$SESSION" ]]; then
+  if [[ -n "$SELECTED_GPUS" ]]; then
+    SESSION="gpu-${SELECTED_GPUS//,/-}"
+  else
+    SESSION="cpu-$(date +%H%M%S)"
+  fi
+  if tmux has-session -t "$SESSION" 2>/dev/null; then
+    SESSION="${SESSION}-$(date +%H%M%S)"
+  fi
+fi
+
+SESSION_TMP="$HOME/cache/tmp/$SESSION"
+
+echo "[gpu-shell] Session : $SESSION"
+echo "[gpu-shell] GPUs    : ${SELECTED_GPUS:-none (CPU-only)}"
+echo "[gpu-shell] Env     : ${CONDA_ENV:-none}"
+echo "[gpu-shell] Workdir : $WORKDIR"
+echo "[gpu-shell] TMPDIR  : $SESSION_TMP"
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  echo "[gpu-shell] Dry run OK."
+  exit 0
+fi
+
+mkdir -p "$SESSION_TMP" "$WORKDIR"
+
+TMUX_CMD=(
+  tmux new-session -d -s "$SESSION" -c "$WORKDIR"
+  -e "CUDA_VISIBLE_DEVICES=$SELECTED_GPUS"
+  -e "TMPDIR=$SESSION_TMP"
+  -e "GPU_USE_SESSION=$SESSION"
+)
+if [[ -n "$CONDA_ENV" ]]; then
+  TMUX_CMD+=(-e "GPU_USE_ENV=$CONDA_ENV")
+fi
+
+"${TMUX_CMD[@]}"
+
+if [[ -t 0 && -t 1 ]]; then
+  if [[ -n "${TMUX:-}" ]]; then
+    exec tmux switch-client -t "$SESSION"
+  else
+    exec tmux attach-session -t "$SESSION"
+  fi
+else
+  echo "[gpu-shell] Non-interactive terminal detected. Attach with: tmux attach -t $SESSION"
+fi

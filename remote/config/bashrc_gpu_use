@@ -1,0 +1,94 @@
+# Managed by gpu-use (deployed to ~/.config/gpu-use/bashrc_gpu_use)
+
+case ":$PATH:" in
+  *":$HOME/bin:"*) ;;
+  *) export PATH="$HOME/bin:$PATH" ;;
+esac
+case ":$PATH:" in
+  *":$HOME/.local/bin:"*) ;;
+  *) export PATH="$HOME/.local/bin:$PATH" ;;
+esac
+
+# Isolate all ML caches and temporary files under one clean directory.
+export GPU_CACHE_ROOT="${GPU_CACHE_ROOT:-$HOME/cache}"
+export HF_HOME="$GPU_CACHE_ROOT/hf"
+export HUGGINGFACE_HUB_CACHE="$GPU_CACHE_ROOT/hf/hub"
+export TORCH_HOME="$GPU_CACHE_ROOT/torch"
+export PIP_CACHE_DIR="$GPU_CACHE_ROOT/pip"
+export UV_CACHE_DIR="$GPU_CACHE_ROOT/uv"
+export TRITON_CACHE_DIR="$GPU_CACHE_ROOT/triton"
+export WANDB_CACHE_DIR="$GPU_CACHE_ROOT/wandb"
+export TMPDIR="${TMPDIR:-$GPU_CACHE_ROOT/tmp}"
+mkdir -p "$TMPDIR" 2>/dev/null || true
+
+export GPU_MAX_PER_USER="${GPU_MAX_PER_USER:-2}"
+
+# CPU thread caps prevent OpenMP/BLAS/tokenizer oversubscription.
+_gpu_threads="${GPU_CPU_THREADS:-4}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-$_gpu_threads}"
+export MKL_NUM_THREADS="${MKL_NUM_THREADS:-$_gpu_threads}"
+export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-$_gpu_threads}"
+export NUMEXPR_NUM_THREADS="${NUMEXPR_NUM_THREADS:-$_gpu_threads}"
+export VECLIB_MAXIMUM_THREADS="${VECLIB_MAXIMUM_THREADS:-$_gpu_threads}"
+export TOKENIZERS_PARALLELISM="${TOKENIZERS_PARALLELISM:-false}"
+unset _gpu_threads
+
+# Lock interactive login shells to no GPUs so accidental commands never touch GPU 0.
+if [ -z "${CUDA_VISIBLE_DEVICES+x}" ]; then
+  export CUDA_VISIBLE_DEVICES=""
+fi
+
+if [ -x "$HOME/miniforge3/bin/conda" ]; then
+  __conda_setup="$("$HOME/miniforge3/bin/conda" 'shell.bash' 'hook' 2>/dev/null)"
+  if [ $? -eq 0 ]; then
+    eval "$__conda_setup"
+  elif [ -f "$HOME/miniforge3/etc/profile.d/conda.sh" ]; then
+    . "$HOME/miniforge3/etc/profile.d/conda.sh"
+  fi
+  unset __conda_setup
+fi
+
+# Activate isolated virtual environment strictly (conda, uv .venv, or explicit venv).
+export GPU_ENV_TYPE="${GPU_ENV_TYPE:-conda}"
+export GPU_DEFAULT_ENV="${GPU_DEFAULT_ENV:-}"
+__target_env="${GPU_USE_ENV:-$GPU_DEFAULT_ENV}"
+case "$GPU_ENV_TYPE" in
+  conda)
+    if [ -n "$__target_env" ] && command -v conda >/dev/null 2>&1; then
+      if [ "${CONDA_DEFAULT_ENV:-}" != "$__target_env" ]; then
+        conda activate "$__target_env" 2>/dev/null || echo "[gpu-use] Warning: conda env '$__target_env' not found." >&2
+      fi
+    fi
+    ;;
+  uv|venv)
+    __venv_path=""
+    if [ -n "$__target_env" ] && [ -f "$__target_env/bin/activate" ]; then
+      __venv_path="$__target_env"
+    elif [ -n "${GPU_RUN_WORKDIR:-}" ] && [ -f "$GPU_RUN_WORKDIR/${__target_env:-.venv}/bin/activate" ]; then
+      __venv_path="$GPU_RUN_WORKDIR/${__target_env:-.venv}"
+    elif [ -f "$PWD/${__target_env:-.venv}/bin/activate" ]; then
+      __venv_path="$PWD/${__target_env:-.venv}"
+    fi
+    if [ -n "$__venv_path" ]; then
+      # shellcheck disable=SC1090
+      source "$__venv_path/bin/activate"
+    fi
+    unset __venv_path
+    ;;
+esac
+unset __target_env
+
+case "$-" in
+  *i*)
+    __gpu_use_ps1_tag() {
+      if [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then
+        printf '[GPU:%s]' "$CUDA_VISIBLE_DEVICES"
+      else
+        printf '[GPU:locked]'
+      fi
+    }
+    if [[ "${PS1:-}" != *"__gpu_use_ps1_tag"* ]]; then
+      export PS1="\$(__gpu_use_ps1_tag) ${PS1:-\u@\h:\w\$ }"
+    fi
+    ;;
+esac

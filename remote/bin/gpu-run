@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+# Run a command inside an isolated GPU-pinned background tmux session with logging and optional NAS push.
+set -euo pipefail
+
+COUNT=""
+GPUS=""
+ENV_NAME=""
+ENV_TYPE="${GPU_ENV_TYPE:-conda}"
+SESSION=""
+WORKDIR="$PWD"
+ALLOW_REUSE=0
+DRY_RUN=0
+PUSH_SPEC=""
+NAS_REMOTE=""
+NAS_ROOT="research"
+HOST_ALIAS="$(hostname -s 2>/dev/null || hostname)"
+GIT_REV=""
+CMD_ARGS=()
+
+usage() {
+  cat <<'EOF'
+Usage: gpu-run [options] -- <command...>
+
+Options:
+  -n <N>                         Auto-select N idle GPUs (default: 1 if -g omitted; 0 = CPU-only)
+  -g <ids>                       Explicitly request GPU indices (e.g. -g 6 or -g 6,7)
+  -e <env_name_or_path>          Isolated env name (conda) or venv path (uv/venv)
+  --env-type <conda|uv|venv>     Virtual environment type (default from profile)
+  -s <session>                   tmux session name (default: job-YYYYmmdd-HHMMSS)
+  -c <dir>                       Working directory (default: current directory)
+  --push-on-done <src>:<nas_dst> Push path to NAS via rclone on exit 0
+  --nas-remote <name>            rclone remote name (e.g. nas)
+  --nas-root <path>              NAS root folder (default: research)
+  --host-alias <alias>           Host alias recorded in runs.jsonl
+  --git-rev <sha>                Git commit SHA recorded in runs.jsonl
+  --allow-reuse                  Allow binding a GPU already occupied exclusively by yourself
+  --dry-run                      Validate GPU guard and print plan without running
+  -h, --help                     Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -n) COUNT="$2"; shift 2 ;;
+    -g) GPUS="$2"; shift 2 ;;
+    -e) ENV_NAME="$2"; shift 2 ;;
+    --env-type) ENV_TYPE="$2"; shift 2 ;;
+    -s) SESSION="$2"; shift 2 ;;
+    -c) WORKDIR="$2"; shift 2 ;;
+    --push-on-done) PUSH_SPEC="$2"; shift 2 ;;
+    --nas-remote) NAS_REMOTE="$2"; shift 2 ;;
+    --nas-root) NAS_ROOT="$2"; shift 2 ;;
+    --host-alias) HOST_ALIAS="$2"; shift 2 ;;
+    --git-rev) GIT_REV="$2"; shift 2 ;;
+    --allow-reuse) ALLOW_REUSE=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; CMD_ARGS=("$@"); break ;;
+    *) CMD_ARGS=("$@"); break ;;
+  esac
+done
+
+if [[ "${#CMD_ARGS[@]}" -eq 0 ]]; then
+  echo "[gpu-run] Error: no command specified." >&2
+  usage >&2
+  exit 1
+fi
+
+if [[ -n "$COUNT" && -n "$GPUS" ]]; then
+  echo "[gpu-run] Cannot specify both -n and -g." >&2
+  exit 1
+fi
+
+TS="$(date +%Y%m%d-%H%M%S)"
+if [[ -z "$SESSION" ]]; then
+  SESSION="job-$TS"
+fi
+
+if tmux has-session -t "$SESSION" 2>/dev/null; then
+  echo "[gpu-run] Error: tmux session '$SESSION' already exists. Choose another -s name or kill it first." >&2
+  exit 1
+fi
+
+SEL_ARGS=(select)
+if [[ -n "$GPUS" ]]; then
+  SEL_ARGS+=(--gpus "$GPUS")
+else
+  SEL_ARGS+=(--count "${COUNT:-1}")
+fi
+if [[ "$ALLOW_REUSE" -eq 1 ]]; then
+  SEL_ARGS+=(--allow-reuse)
+fi
+
+SELECTED_GPUS="$(python3 "$HOME/bin/gpu-guard.py" "${SEL_ARGS[@]}")"
+
+CACHE_BASE="${GPU_CACHE_ROOT:-$HOME/cache}"
+CACHE_BASE="${CACHE_BASE/#\~/$HOME}"
+LOG_DIR="$HOME/logs"
+SESSION_TMP="$CACHE_BASE/tmp/$SESSION"
+LOG_FILE="$LOG_DIR/${SESSION}_${TS}.log"
+RUNNER_SCRIPT="$SESSION_TMP/run.sh"
+
+echo "[gpu-run] Host    : $HOST_ALIAS"
+echo "[gpu-run] Session : $SESSION"
+echo "[gpu-run] GPUs    : ${SELECTED_GPUS:-none (CPU-only)}"
+echo "[gpu-run] Env     : ${ENV_TYPE}:${ENV_NAME:-default}"
+echo "[gpu-run] Workdir : $WORKDIR"
+echo "[gpu-run] Log     : $LOG_FILE"
+if [[ -n "$PUSH_SPEC" ]]; then
+  echo "[gpu-run] NAS Push: $PUSH_SPEC -> ${NAS_REMOTE:-nas}:${NAS_ROOT}"
+fi
+printf '[gpu-run] Command :'
+printf ' %q' "${CMD_ARGS[@]}"
+printf '\n'
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  echo "[gpu-run] Dry run OK."
+  exit 0
+fi
+
+mkdir -p "$LOG_DIR" "$SESSION_TMP" "$WORKDIR"
+
+cat > "$RUNNER_SCRIPT" <<'EOF'
+#!/usr/bin/env bash
+set -o pipefail
+
+if [ -f "$HOME/.config/gpu-use/bashrc_gpu_use" ]; then
+  # shellcheck disable=SC1091
+  source "$HOME/.config/gpu-use/bashrc_gpu_use"
+fi
+
+cd "$GPU_RUN_WORKDIR"
+START_ISO="$(date -Iseconds)"
+ACTIVE_ENV="${CONDA_DEFAULT_ENV:-${VIRTUAL_ENV:-none}}"
+
+{
+  echo "============================================================"
+  echo "[gpu-run] Started : $START_ISO"
+  echo "[gpu-run] Host    : ${GPU_HOST_ALIAS:-$(hostname)}"
+  echo "[gpu-run] Session : $GPU_USE_SESSION"
+  echo "[gpu-run] Workdir : $(pwd)"
+  echo "[gpu-run] GPUs    : ${CUDA_VISIBLE_DEVICES:-none}"
+  echo "[gpu-run] Env     : ${GPU_ENV_TYPE:-conda} ($ACTIVE_ENV)"
+  printf '[gpu-run] Command :'
+  printf ' %q' "$@"
+  printf '\n'
+  echo "============================================================"
+} | tee -a "$GPU_RUN_LOG_FILE"
+
+"$@" 2>&1 | tee -a "$GPU_RUN_LOG_FILE"
+RC=${PIPESTATUS[0]}
+END_ISO="$(date -Iseconds)"
+
+{
+  echo "============================================================"
+  echo "[gpu-run] Finished: $END_ISO | Exit code: $RC"
+  echo "============================================================"
+} | tee -a "$GPU_RUN_LOG_FILE"
+
+# Record lightweight JSONL run ledger locally (and per-host on NAS if configured).
+LEDGER_LOCAL="$HOME/logs/runs.jsonl"
+python3 - "$LEDGER_LOCAL" "$START_ISO" "$END_ISO" "$RC" "$@" <<'PYEOF'
+import json, os, sys
+ledger, start_iso, end_iso, rc = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+rec = {
+    "started_at": start_iso,
+    "finished_at": end_iso,
+    "host": os.environ.get("GPU_HOST_ALIAS", ""),
+    "session": os.environ.get("GPU_USE_SESSION", ""),
+    "gpus": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
+    "git_rev": os.environ.get("GPU_GIT_REV", ""),
+    "workdir": os.environ.get("GPU_RUN_WORKDIR", ""),
+    "exit_code": rc,
+    "log_file": os.environ.get("GPU_RUN_LOG_FILE", ""),
+    "command": " ".join(sys.argv[5:]),
+}
+with open(ledger, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+PYEOF
+
+if [ -n "${GPU_PUSH_SPEC:-}" ] && [ -n "${GPU_NAS_REMOTE:-}" ] && command -v rclone >/dev/null 2>&1; then
+  SRC_PART="${GPU_PUSH_SPEC%%:*}"
+  DST_PART="${GPU_PUSH_SPEC#*:}"
+  if [ "$RC" -eq 0 ] && [ -e "$SRC_PART" ]; then
+    NAS_DST="${GPU_NAS_REMOTE}:${GPU_NAS_ROOT:-research}/${DST_PART}"
+    echo "[gpu-run] Pushing $SRC_PART -> $NAS_DST ..." | tee -a "$GPU_RUN_LOG_FILE"
+    rclone copy "$SRC_PART" "$NAS_DST" --retries 3 2>&1 | tee -a "$GPU_RUN_LOG_FILE" || true
+  fi
+fi
+
+if [ -n "${GPU_NAS_REMOTE:-}" ] && command -v rclone >/dev/null 2>&1; then
+  HOST_SAFE="${GPU_HOST_ALIAS:-host}"
+  rclone copyto "$LEDGER_LOCAL" "${GPU_NAS_REMOTE}:${GPU_NAS_ROOT:-research}/ledger/runs_${HOST_SAFE}.jsonl" --retries 2 >/dev/null 2>&1 || true
+fi
+
+exit "$RC"
+EOF
+chmod 700 "$RUNNER_SCRIPT"
+
+TMUX_CMD=(
+  tmux new-session -d -s "$SESSION" -c "$WORKDIR"
+  -e "CUDA_VISIBLE_DEVICES=$SELECTED_GPUS"
+  -e "TMPDIR=$SESSION_TMP"
+  -e "GPU_USE_SESSION=$SESSION"
+  -e "GPU_RUN_WORKDIR=$WORKDIR"
+  -e "GPU_RUN_LOG_FILE=$LOG_FILE"
+  -e "GPU_ENV_TYPE=$ENV_TYPE"
+  -e "GPU_HOST_ALIAS=$HOST_ALIAS"
+  -e "GPU_GIT_REV=$GIT_REV"
+  -e "GPU_CACHE_ROOT=$CACHE_BASE"
+)
+if [[ -n "$ENV_NAME" ]]; then
+  TMUX_CMD+=(-e "GPU_USE_ENV=$ENV_NAME")
+fi
+if [[ -n "$PUSH_SPEC" ]]; then
+  TMUX_CMD+=(-e "GPU_PUSH_SPEC=$PUSH_SPEC")
+fi
+if [[ -n "$NAS_REMOTE" ]]; then
+  TMUX_CMD+=(-e "GPU_NAS_REMOTE=$NAS_REMOTE" -e "GPU_NAS_ROOT=$NAS_ROOT")
+fi
+TMUX_CMD+=(-- bash "$RUNNER_SCRIPT" "${CMD_ARGS[@]}")
+
+"${TMUX_CMD[@]}"
+
+echo "[gpu-run] Started in tmux session '$SESSION'."
+echo "[gpu-run] Watch logs : tail -f $LOG_FILE"
+echo "[gpu-run] Attach     : tmux attach -t $SESSION"
