@@ -8,14 +8,17 @@ source "$(dirname "$SELF_PATH")/_common.sh"
 
 # Internal fast-path used by fzf --preview (reuses private UI ControlMaster socket)
 if [[ "${1:-}" == "--_ui-preview" ]]; then
-  UI_SOCK="$2"
-  GPU_HOST="$3"
+  UI_SOCK_PREFIX="$2"
+  HOST_ALIAS="$3"
   FNAME="$4"
-  exec ssh -S "$UI_SOCK" "$GPU_HOST" "python3 \$HOME/bin/gpu-logs.py --color -n 60 -- $(printf '%q' "$FNAME")"
+  gpu_load_host "$HOST_ALIAS"
+  gpu_ssh -S "${UI_SOCK_PREFIX}-${HOST_ALIAS}.sock" "$GPU_HOST" "python3 \$HOME/bin/gpu-logs.py --color -n 60 -- $(printf '%q' "$FNAME")"
+  exit $?
 fi
 
 TARGET=""
 TARGET_ALIAS="$GPU_HOST_ALIAS"
+EXPLICIT_HOST=0
 ALL_HOSTS=0
 FOLLOW=0
 ACTIVE=0
@@ -65,7 +68,7 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --host) TARGET_ALIAS="$2"; shift 2 ;;
+    --host) TARGET_ALIAS="$2"; EXPLICIT_HOST=1; shift 2 ;;
     --all-hosts) ALL_HOSTS=1; shift ;;
     -n|--lines) LINES="$2"; shift 2 ;;
     -f|--follow) FOLLOW=1; shift ;;
@@ -98,8 +101,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ "$ALL_HOSTS" -eq 1 ]]; then
-  ALIASES="$(GPU_USE_ROOT="$GPU_USE_ROOT" python3 - <<'PYEOF'
+list_enabled_hosts() {
+  GPU_USE_ROOT="$GPU_USE_ROOT" python3 - <<'PYEOF'
 import os
 from pathlib import Path
 import sys
@@ -111,7 +114,10 @@ for a in cfg.get("hosts", {}):
     if h["enabled"]:
         print(a)
 PYEOF
-)"
+}
+
+if [[ "$ALL_HOSTS" -eq 1 && "$INTERACTIVE" -eq 0 ]]; then
+  ALIASES="$(list_enabled_hosts)"
   for a in $ALIASES; do
     echo "==================== HOST: $a ===================="
     "$SELF_PATH" --host "$a" -a || echo "[$a] unreachable or no active jobs."
@@ -127,49 +133,111 @@ run_interactive_ui() {
     all_flag="--all"
   fi
 
+  local ui_hosts=()
+  if [[ "$EXPLICIT_HOST" -eq 1 && "$ALL_HOSTS" -eq 0 ]]; then
+    ui_hosts=("$TARGET_ALIAS")
+  else
+    while IFS= read -r h_alias; do
+      [[ -n "$h_alias" ]] && ui_hosts+=("$h_alias")
+    done < <(list_enabled_hosts)
+    if [[ "${#ui_hosts[@]}" -eq 0 ]]; then
+      ui_hosts=("$TARGET_ALIAS")
+    fi
+  fi
+
   if ! command -v fzf >/dev/null 2>&1; then
     while true; do
-      ssh "$GPU_HOST" "python3 \$HOME/bin/gpu-logs.py --color $all_flag"
+      for h_alias in "${ui_hosts[@]}"; do
+        gpu_load_host "$h_alias"
+        echo "=== [$h_alias] ==="
+        gpu_ssh "$GPU_HOST" "python3 \$HOME/bin/gpu-logs.py --color $all_flag" || true
+      done
       printf '\nEnter log # or keyword (append -f to follow, -t for tmux, empty to quit): '
       read -r reply || break
       [[ -z "$reply" ]] && break
       # shellcheck disable=SC2086
-      "$SELF_PATH" --host "$GPU_HOST" $reply || true
+      "$SELF_PATH" --host "${ui_hosts[0]}" $reply || true
       printf '\nPress Enter to return to list...'
       read -r _ || break
     done
     return 0
   fi
 
-  # Private temporary SSH multiplex socket scoped strictly to this interactive UI process
-  local ui_sock="/tmp/gpu-logs-ui-$$.sock"
+  UI_SOCK_DIR="$(mktemp -d /tmp/gpu-logs-ui-XXXXXX)"
+  chmod 700 "$UI_SOCK_DIR"
+  UI_SOCK_PREFIX="${UI_SOCK_DIR}/s"
+  CONNECTED_HOSTS=()
   cleanup_ui() {
-    ssh -S "$ui_sock" -O exit "$GPU_HOST" >/dev/null 2>&1 || true
-    rm -f "$ui_sock"
+    local h_a
+    for h_a in ${CONNECTED_HOSTS[@]+"${CONNECTED_HOSTS[@]}"}; do
+      gpu_load_host "$h_a" >/dev/null 2>&1 || continue
+      gpu_ssh -S "${UI_SOCK_PREFIX}-${h_a}.sock" -O exit "$GPU_HOST" >/dev/null 2>&1 || true
+    done
+    rm -rf "${UI_SOCK_DIR:-}"
   }
   trap cleanup_ui EXIT
 
-  echo "[gpu-logs] Connecting to $GPU_HOST..."
-  ssh -MNf -o ControlMaster=yes -o ControlPath="$ui_sock" -o ControlPersist=no "$GPU_HOST"
+  for h_alias in "${ui_hosts[@]}"; do
+    gpu_load_host "$h_alias"
+    echo "[gpu-logs] Connecting to $h_alias ($GPU_HOST)..."
+    if gpu_ssh -MNf -o ConnectTimeout=5 -o BatchMode=yes -o ControlMaster=yes -o ControlPath="${UI_SOCK_PREFIX}-${h_alias}.sock" -o ControlPersist=no "$GPU_HOST" 2>/dev/null; then
+      CONNECTED_HOSTS+=("$h_alias")
+    else
+      echo "[gpu-logs] Skipping unreachable host: $h_alias" >&2
+    fi
+  done
+
+  if [[ "${#CONNECTED_HOSTS[@]}" -eq 0 ]]; then
+    echo "No reachable hosts." >&2
+    return 1
+  fi
 
   local preview_cmd
-  preview_cmd="$(printf '%q' "$SELF_PATH") --_ui-preview $(printf '%q' "$ui_sock") $(printf '%q' "$GPU_HOST") {1}"
+  preview_cmd="$(printf '%q' "$SELF_PATH") --_ui-preview $(printf '%q' "$UI_SOCK_PREFIX") {1} {2}"
+  local prompt_hosts
+  prompt_hosts="$(IFS=,; echo "${CONNECTED_HOSTS[*]}")"
 
   while true; do
-    local list_out
-    list_out="$(ssh -S "$ui_sock" "$GPU_HOST" "python3 \$HOME/bin/gpu-logs.py --picker --color $all_flag")"
+    local list_out=""
+    local host_rows=""
+    for h_alias in "${CONNECTED_HOSTS[@]}"; do
+      gpu_load_host "$h_alias"
+      host_rows="$(gpu_ssh -S "${UI_SOCK_PREFIX}-${h_alias}.sock" "$GPU_HOST" "python3 \$HOME/bin/gpu-logs.py --picker --color $all_flag" 2>/dev/null || true)"
+      if [[ -n "$host_rows" ]]; then
+        while IFS= read -r row; do
+          [[ -z "$row" ]] && continue
+          local f_col s_col d_col
+          f_col="$(printf '%s' "$row" | cut -f1)"
+          s_col="$(printf '%s' "$row" | cut -f2)"
+          d_col="$(printf '%s' "$row" | cut -f3-)"
+          list_out+="$(printf '%s\t%s\t%s\t\033[1;36m[%-6s]\033[0m %s\n' "$h_alias" "$f_col" "$s_col" "$h_alias" "$d_col")"$'\n'
+        done <<< "$host_rows"
+      fi
+    done
     if [[ -z "$list_out" ]]; then
-      echo "No logs found on $GPU_HOST."
+      echo "No logs found across: $prompt_hosts."
       break
     fi
 
+    list_out="$(printf '%s' "$list_out" | python3 -c '
+import re, sys
+rows = [r for r in sys.stdin.read().splitlines() if r.strip()]
+def key(r):
+    cols = r.split("\t")
+    fname = cols[1] if len(cols) > 1 else ""
+    m = re.search(r"(\d{8}-\d{6})", fname)
+    return m.group(1) if m else "00000000-000000"
+rows.sort(key=key, reverse=True)
+sys.stdout.write("\n".join(rows) + ("\n" if rows else ""))
+')"
+
     local sel=""
-    sel="$(printf '%s\n' "$list_out" | fzf \
+    sel="$(printf '%s' "$list_out" | fzf \
       --ansi \
       --reverse \
       --delimiter=$'\t' \
-      --with-nth=3.. \
-      --prompt="gpu-logs ($GPU_HOST)> " \
+      --with-nth=4.. \
+      --prompt="gpu-logs ($prompt_hosts)> " \
       --header="Enter: view (less) | Ctrl-F: follow | Ctrl-T: tmux attach | Ctrl-R: refresh | Esc: quit" \
       --preview="$preview_cmd" \
       --preview-window="down:55%:wrap:follow" \
@@ -178,7 +246,7 @@ run_interactive_ui() {
 
     [[ -z "$sel" ]] && break
 
-    local key line fname sess
+    local key line sel_host fname sess
     key="$(printf '%s\n' "$sel" | sed -n '1p')"
     line="$(printf '%s\n' "$sel" | sed -n '2p')"
 
@@ -187,22 +255,24 @@ run_interactive_ui() {
     fi
     [[ -z "$line" ]] && break
 
-    fname="$(printf '%s' "$line" | cut -f1)"
-    sess="$(printf '%s' "$line" | cut -f2)"
+    sel_host="$(printf '%s' "$line" | cut -f1)"
+    fname="$(printf '%s' "$line" | cut -f2)"
+    sess="$(printf '%s' "$line" | cut -f3)"
+    gpu_load_host "$sel_host"
 
     case "$key" in
       ctrl-f)
         clear || true
-        ssh -t -S "$ui_sock" "$GPU_HOST" "python3 \$HOME/bin/gpu-logs.py --color -n 50 -f -- $(printf '%q' "$fname")" || true
+        gpu_ssh -t -S "${UI_SOCK_PREFIX}-${sel_host}.sock" "$GPU_HOST" "python3 \$HOME/bin/gpu-logs.py --color -n 50 -f -- $(printf '%q' "$fname")" || true
         ;;
       ctrl-t)
-        ssh -t -S "$ui_sock" "$GPU_HOST" "tmux attach-session -t $(printf '%q' "$sess")" || {
-          echo "[gpu-logs] tmux session '$sess' is not active. Press Enter to return..."
+        gpu_ssh -t -S "${UI_SOCK_PREFIX}-${sel_host}.sock" "$GPU_HOST" "tmux attach-session -t $(printf '%q' "$sess")" || {
+          echo "[gpu-logs] tmux session '$sess' is not active on $sel_host. Press Enter to return..."
           read -r _ || true
         }
         ;;
       *)
-        ssh -S "$ui_sock" "$GPU_HOST" "python3 \$HOME/bin/gpu-logs.py --color -n 500 -- $(printf '%q' "$fname")" | less -R +G || true
+        gpu_ssh -S "${UI_SOCK_PREFIX}-${sel_host}.sock" "$GPU_HOST" "python3 \$HOME/bin/gpu-logs.py --color -n 500 -- $(printf '%q' "$fname")" | less -R +G || true
         ;;
     esac
   done
@@ -220,9 +290,10 @@ if [[ "$ATTACH" -eq 1 ]]; then
   if [[ -n "$TARGET" ]]; then
     RESOLVE_CMD+=" $(printf '%q' "$TARGET")"
   fi
-  SESS="$(ssh "$GPU_HOST" "$RESOLVE_CMD")"
+  SESS="$(gpu_ssh "$GPU_HOST" "$RESOLVE_CMD")"
   echo "[gpu-logs] Attaching to tmux session '$SESS' on $GPU_HOST..."
-  exec ssh -t "$GPU_HOST" "tmux attach-session -t $(printf '%q' "$SESS")"
+  gpu_ssh -t "$GPU_HOST" "tmux attach-session -t $(printf '%q' "$SESS")"
+  exit $?
 fi
 
 PY_ARGS=()
