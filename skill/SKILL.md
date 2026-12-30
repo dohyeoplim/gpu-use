@@ -77,7 +77,7 @@ gpu-nas pull datasets/archive.tar.zst data/ --host <alias>
 gpu-nas runs -n 20
 ```
 
-- NAS subpaths always resolve under `<nas.remote_root>/` (no automatic project prefix).
+- NAS subpaths always resolve under `<nas.remote_root>/` (no automatic project prefix). To use a different NAS base folder for a specific project (outside the default `hosts.local.toml` `[nas].remote_root`), set `GPU_NAS_ROOT="Research/OtherLab"` in a project-local `.gpu-use.env` file, export `GPU_NAS_ROOT`, or pass `--nas-root <path>` to `gpu-nas` / `gpu-runpod`.
 - Host-side relative `<src>`/`<dst>` paths resolve under local `$PWD` for `--host local` (default), or `~/<host.remote_root>/<project>/` (or `<docker_workdir>/<project>/`) for `--host <alias>` (override with `-p <name>` or `--raw-path`).
 
 ### 5. Ephemeral Cloud GPU (`gpu-runpod`)

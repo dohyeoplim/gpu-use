@@ -26,6 +26,7 @@ Commands:
 Options:
   --host <local|alias>            Run on local Mac (default) or a remote host profile
   -p, --project <name>            Remote project name for relative paths (default: basename of $PWD)
+  --nas-root <path>               Override NAS remote_root (or set GPU_NAS_ROOT / .gpu-use.env)
   --raw-path                      Treat remote relative paths as home-relative instead of project-relative
   --password                      Prompt interactively for SFTP password during setup
   --dry-run                       Preview transfer without writing
@@ -55,6 +56,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --host) TARGET_HOST="$2"; shift 2 ;;
     -p|--project) PROJECT_NAME="$2"; shift 2 ;;
+    --nas-root) export GPU_NAS_ROOT="${2#/}"; GPU_NAS_ROOT="${GPU_NAS_ROOT%/}"; shift 2 ;;
     --raw-path) RAW_PATH=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --password) USE_PASSWORD=1; shift ;;

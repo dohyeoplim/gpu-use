@@ -38,10 +38,10 @@ Usage:
   gpu-runpod stock
   gpu-runpod up [--gpu "<gpu_id>"] [--dc "<dc_ids>"] [--disk 100] [--vol 30] [--min-mbps 25] [--project <name>] [--extra-pkgs "..."] [--setup-hook <script.sh>] [--yes]
   gpu-runpod sync [--project <name>]
-  gpu-runpod run [--no-auto-stop] [--no-watchdog] [--max-min 180] [--nas-backup <outputs_subpath>] [--project <name>] <session> -- <command...>
+  gpu-runpod run [--no-auto-stop] [--no-watchdog] [--max-min 180] [--nas-backup <outputs_subpath>] [--nas-root <path>] [--project <name>] <session> -- <command...>
   gpu-runpod logs <session> [lines]
-  gpu-runpod pull <remote_outputs_subpath> [local_dir] [--no-nas] [--project <name>]
-  gpu-runpod finish <remote_outputs_subpath> [--project <name>]
+  gpu-runpod pull <remote_outputs_subpath> [local_dir] [--no-nas] [--nas-root <path>] [--project <name>]
+  gpu-runpod finish <remote_outputs_subpath> [--nas-root <path>] [--project <name>]
   gpu-runpod status
   gpu-runpod down
 EOF
@@ -273,6 +273,7 @@ cmd_run() {
       --no-watchdog) use_watchdog=0; shift ;;
       --max-min) max_min="$2"; shift 2 ;;
       --nas-backup) nas_backup="$2"; shift 2 ;;
+      --nas-root) export GPU_NAS_ROOT="${2#/}"; GPU_NAS_ROOT="${GPU_NAS_ROOT%/}"; shift 2 ;;
       --project) proj_name="$2"; shift 2 ;;
       *) break ;;
     esac
@@ -331,6 +332,7 @@ cmd_pull() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --no-nas) to_nas=0; shift ;;
+      --nas-root) export GPU_NAS_ROOT="${2#/}"; GPU_NAS_ROOT="${GPU_NAS_ROOT%/}"; shift 2 ;;
       --project) proj_name="$2"; shift 2 ;;
       *) local_dir="$1"; shift ;;
     esac

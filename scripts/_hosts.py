@@ -386,6 +386,9 @@ def cmd_nas(cfg: dict, _args: argparse.Namespace) -> None:
     nas = dict(cfg.get("nas", {}))
     if nas.get("key_file"):
         nas["key_file"] = os.path.expanduser(str(nas["key_file"]))
+    env_root = os.environ.get("GPU_NAS_ROOT", "").strip().strip("/")
+    if env_root:
+        nas["remote_root"] = env_root
     print(json.dumps(nas, indent=2))
 
 

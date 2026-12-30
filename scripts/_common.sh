@@ -17,6 +17,7 @@ GPU_USE_ROOT="$(cd "$GPU_USE_SCRIPTS_DIR/.." && pwd)"
 _CALLER_GPU_HOST="${GPU_HOST:-}"
 _CALLER_GPU_MAX_PER_USER="${GPU_MAX_PER_USER:-}"
 _CALLER_GPU_REMOTE_ROOT="${GPU_REMOTE_ROOT:-}"
+_CALLER_GPU_NAS_ROOT="${GPU_NAS_ROOT:-}"
 
 if [[ -f "$GPU_USE_ROOT/gpu-use.env" ]]; then
   # shellcheck disable=SC1091
@@ -26,6 +27,14 @@ if [[ -f "$GPU_USE_ROOT/gpu-use.local.env" ]]; then
   # shellcheck disable=SC1091
   source "$GPU_USE_ROOT/gpu-use.local.env"
 fi
+if [[ -f "$PWD/.gpu-use.env" ]]; then
+  # shellcheck disable=SC1091
+  source "$PWD/.gpu-use.env"
+fi
+if [[ -n "$_CALLER_GPU_NAS_ROOT" ]]; then
+  GPU_NAS_ROOT="$_CALLER_GPU_NAS_ROOT"
+fi
+export GPU_NAS_ROOT="${GPU_NAS_ROOT:-}"
 
 # Caller env var wins; otherwise let hosts.toml / hosts.local.toml defaults resolve first.
 GPU_HOST="${_CALLER_GPU_HOST:-}"
