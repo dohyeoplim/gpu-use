@@ -217,7 +217,7 @@ PY
   fi
   echo "Pod ready: id=${POD_ID} dc=${POD_DC} ssh=root@${POD_IP}:${POD_PORT}"
   if command -v gpu-host >/dev/null 2>&1; then
-    gpu-host set runpod --ssh-host "$POD_IP" --ssh-port "$POD_PORT" --enable >/dev/null || true
+    gpu-host set runpod --ssh-host "$POD_IP" --ssh-port "$POD_PORT" --ssh-user root --ephemeral --enable >/dev/null || true
   fi
 
   set +e
