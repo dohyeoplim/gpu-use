@@ -8,7 +8,7 @@ description: >-
 
 # gpu-use
 
-Global CLI wrappers in `~/.local/bin`: `gpu-host`, `gpu-nas`, `gpu-setup`, `gpu-status`, `gpu-sync`, `gpu-run`, `gpu-logs`, `gpu-shell`, and `gpu-tunnel`.
+Global CLI wrappers in `~/.local/bin`: `gpu-host`, `gpu-nas`, `gpu-setup`, `gpu-status`, `gpu-sync`, `gpu-run`, `gpu-logs`, `gpu-shell`, `gpu-tunnel`, and `gpu-runpod`.
 
 ## Rules
 
@@ -18,6 +18,7 @@ Global CLI wrappers in `~/.local/bin`: `gpu-host`, `gpu-nas`, `gpu-setup`, `gpu-
 4. Respect shared CPU and RAM limits: keep OpenMP/BLAS thread caps at the host profile default (`4` on shared servers), keep `TOKENIZERS_PARALLELISM=false`, keep DataLoader `num_workers` to `2-4` per GPU, and never pass `os.cpu_count()` to unbounded worker pools.
 5. Edit code locally on Mac and sync with `gpu-sync` or `gpu-run --sync`. Keep datasets and checkpoints on remote disks and archive outputs to the NAS with `gpu-nas` or `--push-on-done`.
 6. Keep host configs in standard TOML (`hosts.toml` + gitignored `hosts.local.toml`) and run logs in JSONL (`runs.jsonl`).
+7. For ephemeral Runpod GPUs, use `gpu-runpod` (direct `runpodctl` + SSH) instead of repeated Runpod MCP calls. Never provision a billable pod without running `gpu-runpod stock`, stating exact hourly cost, and getting explicit user confirmation (`--yes`). Keep large regeneratable caches on local NVMe (`/tmp`), never archive them to NAS, and always pass `--nas-backup <subpath>` so the detached local watchdog verifies NAS archival, preserves logs, and deletes the pod even if the agent session disconnects.
 
 ## Commands
 
@@ -73,3 +74,19 @@ gpu-nas runs -n 20
 ```
 
 Relative remote paths in `gpu-nas push/pull` resolve under `~/<remote_root>/<current_dir_name>/`; pass `-p <name>` to override or `--raw-path` for home-relative paths.
+
+### 5. Ephemeral Cloud GPU (`gpu-runpod`)
+
+```bash
+gpu-runpod stock                                  # live balance + US/CA GPU stock and $/hr
+gpu-runpod up [--dc "US-NC-2,US-NC-3"] [--setup-hook scripts/fetch.sh] --yes
+gpu-runpod run --nas-backup exp1 [--max-min 180] <session> -- <command...>
+gpu-logs ui                                       # unified kaist + runpod browser (newest first)
+gpu-runpod pull exp1 [local_dir]                  # pull outputs and archive to NAS
+gpu-runpod finish exp1                            # pull, archive to NAS, and delete pod
+gpu-runpod down                                   # delete active pod and disable runpod host
+```
+
+- Defaults to `NVIDIA RTX PRO 6000 Blackwell Server Edition` (96 GB, `$2.69/hr` Secure), US/CA region (`--country-code US`), `--min-cuda-version 12.8`, 100 GB local NVMe disk, and a 25 MB/s IPv4 HuggingFace speed gate (auto-deletes slow hosts; never deploy to `EUR-IS-*`).
+- Automatically detects the current project (`basename $PWD`), syncs code to `/root/Development/<project>`, installs non-torch dependencies from `pyproject.toml`/`requirements.txt` with pinned container `torch`, forwards `~/.cache/huggingface/token` and only the `[nas]` section of `~/.config/rclone/rclone.conf`, and installs remote `gpu-logs`/`gpu-status` helpers.
+- `gpu-runpod run --nas-backup <subpath>` runs `rclone copy` + `rclone check --size-only` to NAS, archives logs to `outputs/logs/runpod/` and NAS `<project>/logs/runpod/`, and spawns a detached local Mac watchdog that deletes the pod on verified backup or stops it on failure, OOM, or `--max-min` deadline.
