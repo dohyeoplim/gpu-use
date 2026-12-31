@@ -305,14 +305,14 @@ fn render_machines(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette, c
                 let used_mb: u64 = h.gpus.iter().map(|g| g.mem_used_mb).sum();
                 let tot_mb: u64 = h.gpus.iter().map(|g| g.mem_total_mb).sum();
                 let vram_pct = ((used_mb.saturating_mul(100)) / tot_mb.max(1)).min(100) as u8;
-                let slot_tag = format!("▸{}x", h.gpus.len());
+                let slot_tag = format!("{}x", h.gpus.len());
                 let idle_col = format!("idle {idle_cnt}/{}", h.gpus.len());
                 let mut spans = vec![
                     Span::styled(
                         format!("{:<9} ", h.alias),
                         Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(format!("{slot_tag:<4}"), Style::default().fg(p.accent)),
+                    Span::styled(format!("{slot_tag:<4}"), Style::default().fg(p.muted)),
                     Span::styled("U ", Style::default().fg(p.muted)),
                     Span::styled(
                         format!("{} {:>3}% ", bar_string(max_u, bar_w), max_u),
@@ -333,6 +333,7 @@ fn render_machines(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette, c
                             .add_modifier(Modifier::BOLD),
                     ));
                 }
+                spans.push(Span::styled(" ▸", Style::default().fg(p.accent)));
                 lines.push(Line::from(spans));
             } else {
                 for (row_i, g) in h.gpus.iter().enumerate() {
@@ -346,11 +347,7 @@ fn render_machines(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette, c
                     } else {
                         "          ".to_string()
                     };
-                    let gpu_tag = if h.gpus.len() > 2 && row_i == 0 {
-                        format!("▾g{}", g.index)
-                    } else {
-                        format!("g{}", g.index)
-                    };
+                    let gpu_tag = format!("g{}", g.index);
                     let mem_col = format!("{used_g:>4.1}/{tot_g:.0}G");
                     let mut spans = vec![
                         Span::styled(alias_col, Style::default().fg(tag).add_modifier(Modifier::BOLD)),
@@ -374,6 +371,9 @@ fn render_machines(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette, c
                                 .fg(temp_color(tc, p))
                                 .add_modifier(Modifier::BOLD),
                         ));
+                    }
+                    if h.gpus.len() > 2 && row_i == 0 {
+                        spans.push(Span::styled(" ▾", Style::default().fg(p.accent)));
                     }
                     lines.push(Line::from(spans));
                 }
