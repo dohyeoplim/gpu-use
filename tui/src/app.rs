@@ -279,6 +279,10 @@ impl AppState {
                 false
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                if m.row == 0 && self.alert_msg.is_some() {
+                    self.alert_msg = None;
+                    return false;
+                }
                 let ja = self.last_metrics.jobs_area;
                 if m.column > ja.x
                     && m.column < ja.x + ja.width.saturating_sub(1)
@@ -339,7 +343,12 @@ impl AppState {
             KeyCode::Esc => {
                 if !self.filter_query.is_empty() {
                     self.filter_query.clear();
+                } else if self.alert_msg.is_some() {
+                    self.alert_msg = None;
                 }
+            }
+            KeyCode::Char('x') => {
+                self.alert_msg = None;
             }
             KeyCode::Char('?') => self.show_help = true,
             KeyCode::Char('q') => return (true, false, false),
@@ -421,6 +430,7 @@ fn map_korean_key(code: KeyCode, mods: KeyModifiers) -> KeyCode {
         KeyCode::Char('ㅡ') => KeyCode::Char('m'),
         KeyCode::Char('ㄹ') => KeyCode::Char('f'),
         KeyCode::Char('ㄱ' | 'ㄲ') => KeyCode::Char('r'),
+        KeyCode::Char('ㅌ') => KeyCode::Char('x'),
         KeyCode::Char('ㅓ') => KeyCode::Char('j'),
         KeyCode::Char('ㅏ') => KeyCode::Char('k'),
         KeyCode::Char('ㅎ') => {

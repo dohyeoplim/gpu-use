@@ -168,7 +168,7 @@ fn render_filter_bar(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette)
 
 fn render_help_popup(frame: &mut Frame, area: Rect, p: &Palette) {
     let w = 44u16.min(area.width.saturating_sub(4));
-    let h = 15u16.min(area.height.saturating_sub(2));
+    let h = 16u16.min(area.height.saturating_sub(2));
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
     let popup = Rect::new(x, y, w, h);
@@ -185,7 +185,8 @@ fn render_help_popup(frame: &mut Frame, area: Rect, p: &Palette) {
         ("/", "Filter log lines"),
         ("m", "Toggle light / dark theme"),
         ("r", "Force refresh & clear alert"),
-        ("? / Esc", "Toggle / close help"),
+        ("x / Esc", "Dismiss alert / clear filter"),
+        ("?", "Toggle help"),
         ("q / Ctrl-C", "Quit"),
     ];
     let lines: Vec<Line> = rows
