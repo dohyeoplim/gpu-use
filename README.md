@@ -1,6 +1,6 @@
 # gpu-use
 
-CLI wrappers and a lightweight Rust TUI for running and monitoring ML jobs across Linux GPU servers, cloud GPUs, and an SFTP NAS.
+CLI wrappers and a lightweight TUI for running and monitoring ML jobs across Linux GPU servers, cloud GPUs, and an SFTP NAS.
 
 ## Install
 
