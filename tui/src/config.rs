@@ -28,6 +28,13 @@ impl HostProfile {
         let mut args = Vec::new();
         if allocate_tty {
             args.push("-t".to_string());
+        } else {
+            args.push("-o".to_string());
+            args.push("ControlMaster=auto".to_string());
+            args.push("-o".to_string());
+            args.push("ControlPersist=120".to_string());
+            args.push("-o".to_string());
+            args.push("ControlPath=/tmp/gpu_tui_mux_%C".to_string());
         }
         if let Some(t) = timeout_sec {
             args.push("-o".to_string());

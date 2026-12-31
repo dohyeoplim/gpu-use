@@ -2,13 +2,19 @@ mod config;
 mod poller;
 mod ui;
 
+use std::env;
+use std::fs;
 use std::io;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -20,7 +26,7 @@ use config::{load_enabled_hosts, resolve_gpu_use_root, shell_quote, HostProfile}
 use poller::{
     fetch_log_tail, fetch_runpod_billing, probe_all_hosts, HostSnapshot, JobEntry, RunpodBilling,
 };
-use ui::{render, AppView, FocusPane};
+use ui::{render, AppView, FocusPane, RenderMetrics, ThemeMode};
 
 enum BgMsg {
     Status {
@@ -37,16 +43,57 @@ enum BgMsg {
     },
 }
 
-enum PollReq {
-    RefreshAll,
-    FetchLog(HostProfile, String),
-}
-
 fn now_hms() -> String {
     let output = Command::new("date").arg("+%H:%M:%S").output();
     match output {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
         _ => "--:--:--".to_string(),
+    }
+}
+
+fn theme_cache_path() -> Option<PathBuf> {
+    env::var("HOME")
+        .ok()
+        .map(|h| PathBuf::from(h).join(".cache/gpu-use/tui_theme"))
+}
+
+fn load_initial_theme() -> ThemeMode {
+    for arg in env::args().skip(1) {
+        if arg == "--light" {
+            return ThemeMode::Light;
+        }
+        if arg == "--dark" {
+            return ThemeMode::Dark;
+        }
+    }
+    if let Ok(v) = env::var("GPU_TUI_THEME") {
+        if v.eq_ignore_ascii_case("light") {
+            return ThemeMode::Light;
+        }
+        if v.eq_ignore_ascii_case("dark") {
+            return ThemeMode::Dark;
+        }
+    }
+    if let Some(p) = theme_cache_path() {
+        if let Ok(txt) = fs::read_to_string(p) {
+            if txt.trim().eq_ignore_ascii_case("light") {
+                return ThemeMode::Light;
+            }
+        }
+    }
+    ThemeMode::Dark
+}
+
+fn save_theme(mode: ThemeMode) {
+    if let Some(p) = theme_cache_path() {
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let val = match mode {
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
+        };
+        let _ = fs::write(p, val);
     }
 }
 
@@ -56,13 +103,21 @@ fn attach_tmux(
     session: &str,
 ) -> io::Result<()> {
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    )?;
     let mut args = host.ssh_args(None, true);
     let cmd = format!("tmux attach -t {}", shell_quote(session));
     args.push(host.wrap_remote_cmd(&cmd, true));
     let _ = Command::new("ssh").args(&args).status();
     enable_raw_mode()?;
-    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        EnterAlternateScreen,
+        EnableMouseCapture
+    )?;
     terminal.clear()?;
     Ok(())
 }
@@ -70,40 +125,47 @@ fn attach_tmux(
 fn main() -> io::Result<()> {
     let root = resolve_gpu_use_root();
     let (tx_msg, rx_msg) = mpsc::channel::<BgMsg>();
-    let (tx_req, rx_req) = mpsc::channel::<PollReq>();
+    let (tx_status, rx_status) = mpsc::channel::<()>();
+    let (tx_log, rx_log) = mpsc::channel::<(HostProfile, String)>();
 
     let root_bg = root.clone();
-    let tx_bg = tx_msg.clone();
+    let tx_status_msg = tx_msg.clone();
     thread::spawn(move || {
-        while let Ok(req) = rx_req.recv() {
-            match req {
-                PollReq::RefreshAll => {
-                    let hosts_cfg = load_enabled_hosts(&root_bg);
-                    let (snaps, jobs) = probe_all_hosts(&hosts_cfg);
-                    let billing = fetch_runpod_billing();
-                    let _ = tx_bg.send(BgMsg::Status {
-                        hosts_cfg,
-                        snaps,
-                        jobs,
-                        billing,
-                        ts: now_hms(),
-                    });
-                }
-                PollReq::FetchLog(host, fname) => {
-                    let lines = fetch_log_tail(&host, &fname, 200);
-                    let _ = tx_bg.send(BgMsg::Log {
-                        host_alias: host.alias,
-                        fname,
-                        lines,
-                    });
-                }
+        while rx_status.recv().is_ok() {
+            while rx_status.try_recv().is_ok() {}
+            let hosts_cfg = load_enabled_hosts(&root_bg);
+            let (snaps, jobs) = probe_all_hosts(&hosts_cfg);
+            let billing = fetch_runpod_billing();
+            let _ = tx_status_msg.send(BgMsg::Status {
+                hosts_cfg,
+                snaps,
+                jobs,
+                billing,
+                ts: now_hms(),
+            });
+        }
+    });
+
+    let tx_log_msg = tx_msg.clone();
+    thread::spawn(move || {
+        while let Ok(mut req) = rx_log.recv() {
+            // Coalesce rapid job-selection changes so only the latest log is fetched.
+            while let Ok(newer) = rx_log.try_recv() {
+                req = newer;
             }
+            let (host, fname) = req;
+            let lines = fetch_log_tail(&host, &fname, 250);
+            let _ = tx_log_msg.send(BgMsg::Log {
+                host_alias: host.alias,
+                fname,
+                lines,
+            });
         }
     });
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -114,215 +176,312 @@ fn main() -> io::Result<()> {
     let mut selected_job: usize = 0;
     let mut log_lines: Vec<String> = vec!["Fetching live status and logs...".to_string()];
     let mut log_scroll: u16 = 0;
+    let mut last_metrics = RenderMetrics::default();
     let mut follow = true;
     let mut focus = FocusPane::Jobs;
+    let mut theme = load_initial_theme();
     let mut filter_mode = false;
     let mut filter_query = String::new();
     let mut last_refresh = "--:--:--".to_string();
     let mut tick: usize = 0;
 
-    let _ = tx_req.send(PollReq::RefreshAll);
+    let _ = tx_status.send(());
     let mut last_status_poll = Instant::now();
     let mut last_log_poll = Instant::now();
 
+    let request_selected_log =
+        |jobs: &[JobEntry], selected: usize, hosts_cfg: &[HostProfile], tx: &mpsc::Sender<(HostProfile, String)>| {
+            if let Some(job) = jobs.get(selected) {
+                if let Some(h) = hosts_cfg.iter().find(|x| x.alias == job.host_alias) {
+                    let _ = tx.send((h.clone(), job.fname.clone()));
+                }
+            }
+        };
+
     let run_res: io::Result<()> = (|| -> io::Result<()> {
         loop {
-        tick = tick.wrapping_add(1);
+            tick = tick.wrapping_add(1);
 
-        while let Ok(msg) = rx_msg.try_recv() {
-            match msg {
-                BgMsg::Status {
-                    hosts_cfg: hc,
-                    snaps: s,
-                    jobs: new_jobs,
-                    billing: b,
-                    ts,
-                } => {
-                    let prev_key = jobs
-                        .get(selected_job)
-                        .map(|j| (j.host_alias.clone(), j.fname.clone()));
-                    hosts_cfg = hc;
-                    snaps = s;
-                    jobs = new_jobs;
-                    billing = b;
-                    last_refresh = ts;
-                    if let Some((ph, pf)) = prev_key {
-                        if let Some(pos) = jobs
-                            .iter()
-                            .position(|j| j.host_alias == ph && j.fname == pf)
-                        {
-                            selected_job = pos;
+            while let Ok(msg) = rx_msg.try_recv() {
+                match msg {
+                    BgMsg::Status {
+                        hosts_cfg: hc,
+                        snaps: s,
+                        jobs: new_jobs,
+                        billing: b,
+                        ts,
+                    } => {
+                        let prev_key = jobs
+                            .get(selected_job)
+                            .map(|j| (j.host_alias.clone(), j.fname.clone()));
+                        hosts_cfg = hc;
+                        snaps = s;
+                        jobs = new_jobs;
+                        billing = b;
+                        last_refresh = ts;
+                        let selection_changed = if let Some((ph, pf)) = prev_key {
+                            if let Some(pos) = jobs
+                                .iter()
+                                .position(|j| j.host_alias == ph && j.fname == pf)
+                            {
+                                selected_job = pos;
+                                false
+                            } else {
+                                selected_job = selected_job.min(jobs.len().saturating_sub(1));
+                                true
+                            }
                         } else {
-                            selected_job = selected_job.min(jobs.len().saturating_sub(1));
-                        }
-                    } else {
-                        selected_job = 0;
-                    }
-                    if let Some(job) = jobs.get(selected_job) {
-                        if let Some(h) = hosts_cfg.iter().find(|x| x.alias == job.host_alias) {
-                            let _ = tx_req.send(PollReq::FetchLog(h.clone(), job.fname.clone()));
-                        }
-                    }
-                }
-                BgMsg::Log {
-                    host_alias,
-                    fname,
-                    lines,
-                } => {
-                    if let Some(cur) = jobs.get(selected_job) {
-                        if cur.host_alias == host_alias && cur.fname == fname {
-                            log_lines = lines;
-                        }
-                    }
-                }
-            }
-        }
-
-        if last_status_poll.elapsed() >= Duration::from_secs(6) {
-            let _ = tx_req.send(PollReq::RefreshAll);
-            last_status_poll = Instant::now();
-        }
-        if last_log_poll.elapsed() >= Duration::from_secs(2) {
-            if let Some(job) = jobs.get(selected_job) {
-                if let Some(h) = hosts_cfg.iter().find(|x| x.alias == job.host_alias) {
-                    let _ = tx_req.send(PollReq::FetchLog(h.clone(), job.fname.clone()));
-                }
-            }
-            last_log_poll = Instant::now();
-        }
-
-        let view = AppView {
-            hosts: &snaps,
-            jobs: &jobs,
-            billing: &billing,
-            selected_job,
-            log_lines: &log_lines,
-            log_scroll,
-            follow,
-            focus,
-            filter_mode,
-            filter_query: &filter_query,
-            last_refresh: &last_refresh,
-            tick,
-        };
-        terminal.draw(|f| render(f, &view))?;
-
-        if event::poll(Duration::from_millis(120))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind != KeyEventKind::Press {
-                    continue;
-                }
-                if filter_mode {
-                    match key.code {
-                        KeyCode::Enter => filter_mode = false,
-                        KeyCode::Esc => {
-                            filter_query.clear();
-                            filter_mode = false;
-                        }
-                        KeyCode::Backspace => {
-                            filter_query.pop();
-                        }
-                        KeyCode::Char(c) => filter_query.push(c),
-                        _ => {}
-                    }
-                    continue;
-                }
-
-                if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-                    break;
-                }
-                match key.code {
-                    KeyCode::Char('q') => break,
-                    KeyCode::Tab => {
-                        focus = match focus {
-                            FocusPane::Jobs => FocusPane::Logs,
-                            FocusPane::Logs => FocusPane::Jobs,
+                            selected_job = 0;
+                            true
                         };
-                    }
-                    KeyCode::Char('f') => {
-                        follow = !follow;
-                        if follow {
-                            log_scroll = u16::MAX;
+                        if selection_changed || log_lines.len() <= 1 {
+                            request_selected_log(&jobs, selected_job, &hosts_cfg, &tx_log);
+                            last_log_poll = Instant::now();
                         }
                     }
-                    KeyCode::Char('/') => {
-                        filter_mode = true;
-                    }
-                    KeyCode::Char('r') => {
-                        let _ = tx_req.send(PollReq::RefreshAll);
-                        last_status_poll = Instant::now();
-                    }
-                    KeyCode::Char('j') | KeyCode::Down => {
-                        if focus == FocusPane::Jobs && !jobs.is_empty() {
-                            selected_job = (selected_job + 1).min(jobs.len() - 1);
-                            follow = true;
-                            if let Some(job) = jobs.get(selected_job) {
-                                if let Some(h) =
-                                    hosts_cfg.iter().find(|x| x.alias == job.host_alias)
-                                {
-                                    let _ = tx_req
-                                        .send(PollReq::FetchLog(h.clone(), job.fname.clone()));
-                                }
+                    BgMsg::Log {
+                        host_alias,
+                        fname,
+                        lines,
+                    } => {
+                        if let Some(cur) = jobs.get(selected_job) {
+                            if cur.host_alias == host_alias && cur.fname == fname {
+                                log_lines = lines;
                             }
-                        } else if focus == FocusPane::Logs {
+                        }
+                    }
+                }
+            }
+
+            if last_status_poll.elapsed() >= Duration::from_secs(6) {
+                let _ = tx_status.send(());
+                last_status_poll = Instant::now();
+            }
+            if last_log_poll.elapsed() >= Duration::from_secs(2) {
+                request_selected_log(&jobs, selected_job, &hosts_cfg, &tx_log);
+                last_log_poll = Instant::now();
+            }
+
+            let view = AppView {
+                hosts: &snaps,
+                jobs: &jobs,
+                billing: &billing,
+                selected_job,
+                log_lines: &log_lines,
+                log_scroll,
+                follow,
+                focus,
+                theme,
+                filter_mode,
+                filter_query: &filter_query,
+                last_refresh: &last_refresh,
+                tick,
+            };
+            terminal.draw(|f| {
+                last_metrics = render(f, &view);
+            })?;
+            if follow {
+                log_scroll = last_metrics.max_log_scroll;
+            } else {
+                log_scroll = log_scroll.min(last_metrics.max_log_scroll);
+            }
+
+            if event::poll(Duration::from_millis(80))? {
+                match event::read()? {
+                    Event::Mouse(m) => match m.kind {
+                        MouseEventKind::ScrollUp => {
+                            let base = if follow {
+                                last_metrics.max_log_scroll
+                            } else {
+                                log_scroll
+                            };
                             follow = false;
-                            log_scroll = log_scroll.saturating_add(3);
+                            log_scroll = base.saturating_sub(3);
                         }
-                    }
-                    KeyCode::Char('k') | KeyCode::Up => {
-                        if focus == FocusPane::Jobs && !jobs.is_empty() {
-                            selected_job = selected_job.saturating_sub(1);
-                            follow = true;
-                            if let Some(job) = jobs.get(selected_job) {
-                                if let Some(h) =
-                                    hosts_cfg.iter().find(|x| x.alias == job.host_alias)
-                                {
-                                    let _ = tx_req
-                                        .send(PollReq::FetchLog(h.clone(), job.fname.clone()));
+                        MouseEventKind::ScrollDown => {
+                            let next = log_scroll.saturating_add(3);
+                            if next >= last_metrics.max_log_scroll {
+                                log_scroll = last_metrics.max_log_scroll;
+                                follow = true;
+                            } else {
+                                log_scroll = next;
+                            }
+                        }
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            let ja = last_metrics.jobs_area;
+                            if m.column > ja.x
+                                && m.column < ja.x + ja.width.saturating_sub(1)
+                                && m.row > ja.y
+                                && m.row < ja.y + ja.height.saturating_sub(1)
+                            {
+                                let idx = (m.row - ja.y - 1) as usize;
+                                if idx < jobs.len() && idx != selected_job {
+                                    selected_job = idx;
+                                    follow = true;
+                                    log_lines = vec!["Loading log...".to_string()];
+                                    request_selected_log(&jobs, selected_job, &hosts_cfg, &tx_log);
+                                    last_log_poll = Instant::now();
                                 }
                             }
-                        } else if focus == FocusPane::Logs {
-                            follow = false;
-                            log_scroll = log_scroll.saturating_sub(3);
                         }
-                    }
-                    KeyCode::PageDown => {
-                        follow = false;
-                        log_scroll = log_scroll.saturating_add(12);
-                    }
-                    KeyCode::PageUp => {
-                        follow = false;
-                        log_scroll = log_scroll.saturating_sub(12);
-                    }
-                    KeyCode::Char('g') => {
-                        follow = false;
-                        log_scroll = 0;
-                    }
-                    KeyCode::Char('G') => {
-                        follow = true;
-                    }
-                    KeyCode::Char('t') => {
-                        if let Some(job) = jobs.get(selected_job) {
-                            if !job.session.is_empty() {
-                                if let Some(h) =
-                                    hosts_cfg.iter().find(|x| x.alias == job.host_alias)
-                                {
-                                    attach_tmux(&mut terminal, h, &job.session)?;
-                                    let _ = tx_req.send(PollReq::RefreshAll);
+                        _ => {}
+                    },
+                    Event::Key(key) => {
+                        if key.kind != KeyEventKind::Press {
+                            continue;
+                        }
+                        if filter_mode {
+                            match key.code {
+                                KeyCode::Enter => filter_mode = false,
+                                KeyCode::Esc => {
+                                    filter_query.clear();
+                                    filter_mode = false;
+                                }
+                                KeyCode::Backspace => {
+                                    filter_query.pop();
+                                }
+                                KeyCode::Char(c) => filter_query.push(c),
+                                _ => {}
+                            }
+                            continue;
+                        }
+
+                        if key.modifiers.contains(KeyModifiers::CONTROL)
+                            && key.code == KeyCode::Char('c')
+                        {
+                            break;
+                        }
+                        match key.code {
+                            KeyCode::Char('q') => break,
+                            KeyCode::Tab => {
+                                focus = match focus {
+                                    FocusPane::Jobs => FocusPane::Logs,
+                                    FocusPane::Logs => FocusPane::Jobs,
+                                };
+                            }
+                            KeyCode::Char('m') => {
+                                theme = theme.toggle();
+                                save_theme(theme);
+                            }
+                            KeyCode::Char('f') => {
+                                follow = !follow;
+                                if follow {
+                                    log_scroll = last_metrics.max_log_scroll;
                                 }
                             }
+                            KeyCode::Char('/') => {
+                                filter_mode = true;
+                            }
+                            KeyCode::Char('r') => {
+                                let _ = tx_status.send(());
+                                request_selected_log(&jobs, selected_job, &hosts_cfg, &tx_log);
+                                last_status_poll = Instant::now();
+                                last_log_poll = Instant::now();
+                            }
+                            KeyCode::Char('j') | KeyCode::Down => {
+                                if focus == FocusPane::Jobs && !jobs.is_empty() {
+                                    let next = (selected_job + 1).min(jobs.len() - 1);
+                                    if next != selected_job {
+                                        selected_job = next;
+                                        follow = true;
+                                        log_lines = vec!["Loading log...".to_string()];
+                                        request_selected_log(
+                                            &jobs,
+                                            selected_job,
+                                            &hosts_cfg,
+                                            &tx_log,
+                                        );
+                                        last_log_poll = Instant::now();
+                                    }
+                                } else if focus == FocusPane::Logs {
+                                    let next = log_scroll.saturating_add(3);
+                                    if next >= last_metrics.max_log_scroll {
+                                        log_scroll = last_metrics.max_log_scroll;
+                                        follow = true;
+                                    } else {
+                                        log_scroll = next;
+                                    }
+                                }
+                            }
+                            KeyCode::Char('k') | KeyCode::Up => {
+                                if focus == FocusPane::Jobs && !jobs.is_empty() {
+                                    let prev = selected_job.saturating_sub(1);
+                                    if prev != selected_job {
+                                        selected_job = prev;
+                                        follow = true;
+                                        log_lines = vec!["Loading log...".to_string()];
+                                        request_selected_log(
+                                            &jobs,
+                                            selected_job,
+                                            &hosts_cfg,
+                                            &tx_log,
+                                        );
+                                        last_log_poll = Instant::now();
+                                    }
+                                } else if focus == FocusPane::Logs {
+                                    let base = if follow {
+                                        last_metrics.max_log_scroll
+                                    } else {
+                                        log_scroll
+                                    };
+                                    follow = false;
+                                    log_scroll = base.saturating_sub(3);
+                                }
+                            }
+                            KeyCode::PageDown => {
+                                let next = log_scroll.saturating_add(12);
+                                if next >= last_metrics.max_log_scroll {
+                                    log_scroll = last_metrics.max_log_scroll;
+                                    follow = true;
+                                } else {
+                                    log_scroll = next;
+                                }
+                            }
+                            KeyCode::PageUp => {
+                                let base = if follow {
+                                    last_metrics.max_log_scroll
+                                } else {
+                                    log_scroll
+                                };
+                                follow = false;
+                                log_scroll = base.saturating_sub(12);
+                            }
+                            KeyCode::Char('g') => {
+                                follow = false;
+                                log_scroll = 0;
+                            }
+                            KeyCode::Char('G') => {
+                                follow = true;
+                                log_scroll = last_metrics.max_log_scroll;
+                            }
+                            KeyCode::Char('t') => {
+                                if let Some(job) = jobs.get(selected_job) {
+                                    if !job.session.is_empty() {
+                                        if let Some(h) =
+                                            hosts_cfg.iter().find(|x| x.alias == job.host_alias)
+                                        {
+                                            attach_tmux(&mut terminal, h, &job.session)?;
+                                            let _ = tx_status.send(());
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     _ => {}
                 }
             }
         }
-        }
         Ok(())
     })();
 
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    )?;
     terminal.show_cursor()?;
     run_res
 }
