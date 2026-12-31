@@ -108,16 +108,23 @@ fi
 } | tee -a "\$LOG_PATH" || true
 
 BACKUP_OK=0
-if [[ -n "\$NAS_BACKUP" && -n "\$NAS_BASE" && "\$rc" -eq 0 ]]; then
-  echo "[auto-backup] uploading /workspace/outputs/\${NAS_BACKUP} -> \${NAS_BASE}/\${NAS_BACKUP}" | tee -a "\$LOG_PATH" || true
-  if command -v rclone >/dev/null 2>&1 \
-     && rclone copy --exclude 'vit_cache_*.pt' "/workspace/outputs/\${NAS_BACKUP}" "\${NAS_BASE}/\${NAS_BACKUP}" >> "\$LOG_PATH" 2>&1 \
-     && rclone check --size-only --exclude 'vit_cache_*.pt' "/workspace/outputs/\${NAS_BACKUP}" "\${NAS_BASE}/\${NAS_BACKUP}" >> "\$LOG_PATH" 2>&1; then
-    echo "[auto-backup] VERIFIED on NAS" | tee -a "\$LOG_PATH" || true
-    BACKUP_OK=1
+if [[ -n "\$NAS_BACKUP" && -n "\$NAS_BASE" && -d "/workspace/outputs/\${NAS_BACKUP}" ]]; then
+  if [[ "\$rc" -eq 0 ]]; then
+    echo "[auto-backup] uploading /workspace/outputs/\${NAS_BACKUP} -> \${NAS_BASE}/\${NAS_BACKUP}" | tee -a "\$LOG_PATH" || true
+    if command -v rclone >/dev/null 2>&1 \
+       && rclone copy --exclude 'vit_cache_*.pt' "/workspace/outputs/\${NAS_BACKUP}" "\${NAS_BASE}/\${NAS_BACKUP}" >> "\$LOG_PATH" 2>&1 \
+       && rclone check --size-only --exclude 'vit_cache_*.pt' "/workspace/outputs/\${NAS_BACKUP}" "\${NAS_BASE}/\${NAS_BACKUP}" >> "\$LOG_PATH" 2>&1; then
+      echo "[auto-backup] VERIFIED on NAS" | tee -a "\$LOG_PATH" || true
+      BACKUP_OK=1
+    else
+      echo "[auto-backup] FAILED — keeping pod volume for recovery" | tee -a "\$LOG_PATH" || true
+      BACKUP_OK=0
+    fi
   else
-    echo "[auto-backup] FAILED — keeping pod volume for recovery" | tee -a "\$LOG_PATH" || true
-    BACKUP_OK=0
+    echo "[auto-backup] job exited \${rc}; saving partial outputs to \${NAS_BASE}/\${NAS_BACKUP}..." | tee -a "\$LOG_PATH" || true
+    if command -v rclone >/dev/null 2>&1; then
+      rclone copy --exclude 'vit_cache_*.pt' "/workspace/outputs/\${NAS_BACKUP}" "\${NAS_BASE}/\${NAS_BACKUP}" >> "\$LOG_PATH" 2>&1 || true
+    fi
   fi
 fi
 

@@ -216,8 +216,24 @@ print('unknown')
   fi
 
   echo "Creating Runpod pod (${gpu_id}, \$${price_info}/hr) and waiting for SSH..."
-  local pod_json
-  pod_json="$(runpodctl "${create_args[@]}")"
+  local pod_json create_rc=0 create_err
+  create_err="$(mktemp /tmp/rp_create_err.XXXXXX)"
+  set +e
+  pod_json="$(runpodctl "${create_args[@]}" 2>"$create_err")"
+  create_rc=$?
+  set -e
+  if [[ "$create_rc" -ne 0 ]]; then
+    cat "$create_err" >&2
+    local stuck_id
+    stuck_id="$(grep -oE 'pod [a-z0-9]{10,20}' "$create_err" | head -n 1 | awk '{print $2}' || true)"
+    rm -f "$create_err"
+    if [[ -n "$stuck_id" ]]; then
+      echo "SSH wait timed out or failed; auto-deleting stuck pod ${stuck_id}..." >&2
+      runpodctl pod delete "$stuck_id" >/dev/null 2>&1 || true
+    fi
+    exit "$create_rc"
+  fi
+  rm -f "$create_err"
   local parsed
   parsed="$(python3 - "$pod_json" "$gpu_id" "$proj_name" <<'PY'
 import json, shlex, sys
@@ -435,7 +451,7 @@ cmd_finish() {
 cmd_status() {
   runpodctl user | python3 -c "import json,sys; u=json.load(sys.stdin); print(f'Balance: \${u.get(\"clientBalance\",0):.2f}  Spend/hr: \${u.get(\"currentSpendPerHr\",0):.2f}')"
   local pods_json
-  pods_json="$(runpodctl pod list)"
+  pods_json="$(runpodctl pod list --all)"
   local stale_file
   stale_file="$(mktemp /tmp/rp_stale.XXXXXX)"
   python3 - "$pods_json" "$STATE_DIR" "$stale_file" <<'PY'
@@ -474,7 +490,9 @@ else:
         pid = p.get("id", "")
         slot = slot_by_id.get(pid, "-")
         dc = (p.get("machine") or {}).get("dataCenterId", "")
-        print(f"Pod {pid} | slot={slot} | {p.get('name')} | {p.get('desiredStatus')} | ${p.get('costPerHr', 0):.2f}/hr | dc={dc}")
+        st = str(p.get("desiredStatus", ""))
+        note = "  [STOPPED: vol still billing; run down or delete]" if st != "RUNNING" else ""
+        print(f"Pod {pid} | slot={slot} | {p.get('name')} | {st} | ${p.get('costPerHr', 0):.2f}/hr | dc={dc}{note}")
 with open(stale_file, "w", encoding="utf-8") as fh:
     for a in stale:
         fh.write(a + "\n")
