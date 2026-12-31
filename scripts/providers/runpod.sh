@@ -546,6 +546,50 @@ cmd_down() {
   _delete_single_slot
 }
 
+cmd_billing() {
+  local user_json pods_json
+  user_json="$(runpodctl user 2>/dev/null || echo '{}')"
+  pods_json="$(runpodctl pod list 2>/dev/null || echo '[]')"
+  python3 - "$user_json" "$pods_json" "$STATE_DIR" <<'PY'
+import glob, json, os, sys
+try:
+    user = json.loads(sys.argv[1])
+    pods = json.loads(sys.argv[2])
+except Exception:
+    print("{}")
+    raise SystemExit(0)
+state_dir = sys.argv[3]
+alias_by_id = {}
+for path in sorted(glob.glob(os.path.join(state_dir, "runpod_*.env"))):
+    base = os.path.basename(path)
+    slot = "default" if base == "runpod_active.env" else base[len("runpod_"):-len(".env")]
+    alias = "runpod" if slot == "default" else f"runpod-{slot}"
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("POD_ID="):
+                pid = line.split("=", 1)[1].strip().strip("'\"")
+                if pid:
+                    alias_by_id[pid] = alias
+pod_costs = {}
+if isinstance(pods, list):
+    for p in pods:
+        if not isinstance(p, dict):
+            continue
+        pid = str(p.get("id", ""))
+        alias = alias_by_id.get(pid)
+        cost = p.get("costPerHr")
+        if alias and isinstance(cost, (int, float)):
+            pod_costs[alias] = float(cost)
+out = {
+    "provider": "runpod",
+    "balance": float(user.get("clientBalance", 0.0) or 0.0),
+    "spend_per_hr": float(user.get("currentSpendPerHr", 0.0) or 0.0),
+    "pods": pod_costs,
+}
+print(json.dumps(out))
+PY
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --name|-N) set_pod_slot "$2"; shift 2 ;;
@@ -564,6 +608,7 @@ case "$sub" in
   pull) cmd_pull "$@" ;;
   finish) cmd_finish "$@" ;;
   status) cmd_status "$@" ;;
+  billing) cmd_billing "$@" ;;
   down) cmd_down "$@" ;;
   *) usage; exit 2 ;;
 esac

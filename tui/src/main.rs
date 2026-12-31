@@ -25,8 +25,8 @@ use ratatui::Terminal;
 
 use config::{load_enabled_hosts, resolve_gpu_use_root, HostProfile};
 use poller::{
-    extract_compact_progress, fetch_log_tail, fetch_runpod_billing, probe_all_hosts, HostSnapshot,
-    JobEntry, JobState, RunpodBilling,
+    extract_compact_progress, fetch_log_tail, fetch_provider_costs, probe_all_hosts, HostSnapshot,
+    JobEntry, JobState,
 };
 use ui::{render, AppView, FocusPane, RenderMetrics, ThemeMode};
 
@@ -35,7 +35,6 @@ enum BgMsg {
         hosts_cfg: Vec<HostProfile>,
         snaps: Vec<HostSnapshot>,
         jobs: Vec<JobEntry>,
-        billing: RunpodBilling,
         ts: String,
     },
     Log {
@@ -111,13 +110,15 @@ fn main() -> io::Result<()> {
         while rx_status.recv().is_ok() {
             while rx_status.try_recv().is_ok() {}
             let hosts_cfg = load_enabled_hosts(&root_bg);
-            let (snaps, jobs) = probe_all_hosts(&hosts_cfg);
-            let billing = fetch_runpod_billing();
+            let (mut snaps, jobs) = probe_all_hosts(&hosts_cfg);
+            let costs = fetch_provider_costs(&root_bg, &hosts_cfg);
+            for s in &mut snaps {
+                s.cost_per_hr = costs.get(&s.alias).copied();
+            }
             let _ = tx_status_msg.send(BgMsg::Status {
                 hosts_cfg,
                 snaps,
                 jobs,
-                billing,
                 ts: now_hms(),
             });
         }
@@ -160,7 +161,6 @@ fn main() -> io::Result<()> {
     let mut hosts_cfg: Vec<HostProfile> = load_enabled_hosts(&root);
     let mut snaps: Vec<HostSnapshot> = Vec::new();
     let mut jobs: Vec<JobEntry> = Vec::new();
-    let mut billing = RunpodBilling::default();
     let mut selected_job: usize = 0;
     let mut log_lines: Vec<String> = vec!["Fetching live status and logs...".to_string()];
     let mut log_scroll: u16 = 0;
@@ -199,7 +199,6 @@ fn main() -> io::Result<()> {
                         hosts_cfg: hc,
                         snaps: s,
                         jobs: new_jobs,
-                        billing: b,
                         ts,
                     } => {
                         let prev_key = jobs
@@ -229,7 +228,6 @@ fn main() -> io::Result<()> {
                                 .insert((j.host_alias.clone(), j.fname.clone()), j.state.clone());
                         }
                         jobs = new_jobs;
-                        billing = b;
                         last_refresh = ts;
                         let selection_changed = if let Some((ph, pf)) = prev_key {
                             if let Some(pos) = jobs
@@ -287,7 +285,6 @@ fn main() -> io::Result<()> {
             let view = AppView {
                 hosts: &snaps,
                 jobs: &jobs,
-                billing: &billing,
                 selected_job,
                 log_lines: &log_lines,
                 log_scroll,

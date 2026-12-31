@@ -4,7 +4,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::poller::{HostSnapshot, JobEntry, JobState, RunpodBilling};
+use crate::poller::{HostSnapshot, JobEntry, JobState};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FocusPane {
@@ -90,7 +90,6 @@ fn palette(mode: ThemeMode) -> Palette {
 pub struct AppView<'a> {
     pub hosts: &'a [HostSnapshot],
     pub jobs: &'a [JobEntry],
-    pub billing: &'a RunpodBilling,
     pub selected_job: usize,
     pub log_lines: &'a [String],
     pub log_scroll: u16,
@@ -351,6 +350,16 @@ fn render_machines(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette, c
                                 .add_modifier(Modifier::BOLD),
                         ));
                     }
+                    if row_i == 0 {
+                        if let Some(cost) = h.cost_per_hr {
+                            if cost > 0.0 {
+                                spans.push(Span::styled(
+                                    format!(" ${cost:.2}/h"),
+                                    Style::default().fg(p.warn).add_modifier(Modifier::BOLD),
+                                ));
+                            }
+                        }
+                    }
                     if h.gpus.len() > 2 && row_i == 0 {
                         spans.push(Span::styled(" ▾", Style::default().fg(p.accent)));
                     }
@@ -360,26 +369,11 @@ fn render_machines(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette, c
         }
     }
 
-    let mut title_spans = vec![Span::styled(
-        " Machines ",
-        Style::default().fg(p.text).add_modifier(Modifier::BOLD),
-    )];
-    if view.billing.available && view.hosts.iter().any(|h| h.ephemeral) {
-        let rate_col = if view.billing.spend_per_hr > 0.01 {
-            p.warn
-        } else {
-            p.ok
-        };
-        title_spans.push(Span::styled(
-            format!(
-                "${:.2} (${:.2}/h) ",
-                view.billing.balance, view.billing.spend_per_hr
-            ),
-            Style::default().fg(rate_col).add_modifier(Modifier::BOLD),
-        ));
-    }
     let block = Block::default()
-        .title(Line::from(title_spans))
+        .title(Span::styled(
+            " Machines ",
+            Style::default().fg(p.text).add_modifier(Modifier::BOLD),
+        ))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(p.border));
     frame.render_widget(Paragraph::new(lines).block(block), area);

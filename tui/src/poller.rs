@@ -1,4 +1,7 @@
+use std::collections::HashMap;
+use std::fs;
 use std::io::Read;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,6 +24,7 @@ pub struct HostSnapshot {
     pub alias: String,
     pub online: bool,
     pub ephemeral: bool,
+    pub cost_per_hr: Option<f64>,
     pub gpus: Vec<GpuInfo>,
     pub error: Option<String>,
 }
@@ -41,13 +45,6 @@ pub struct JobEntry {
     pub state: JobState,
     pub progress: Option<String>,
     pub sort_key: String,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct RunpodBilling {
-    pub balance: f64,
-    pub spend_per_hr: f64,
-    pub available: bool,
 }
 
 pub fn strip_ansi(input: &str) -> String {
@@ -232,6 +229,7 @@ fn parse_gpu_status(host: &HostProfile, raw: &str) -> HostSnapshot {
                 alias: host.alias.clone(),
                 online: true,
                 ephemeral: host.ephemeral,
+                cost_per_hr: None,
                 gpus,
                 error: None,
             };
@@ -261,6 +259,7 @@ fn parse_gpu_status(host: &HostProfile, raw: &str) -> HostSnapshot {
         alias: host.alias.clone(),
         online: true,
         ephemeral: host.ephemeral,
+        cost_per_hr: None,
         gpus,
         error: None,
     }
@@ -340,6 +339,7 @@ fn probe_single_host(host: HostProfile) -> (HostSnapshot, Vec<JobEntry>) {
                 alias: host.alias.clone(),
                 online: false,
                 ephemeral: host.ephemeral,
+                cost_per_hr: None,
                 gpus: Vec::new(),
                 error: Some(err),
             },
@@ -373,26 +373,37 @@ pub fn probe_all_hosts(hosts: &[HostProfile]) -> (Vec<HostSnapshot>, Vec<JobEntr
     (snaps, jobs)
 }
 
-pub fn fetch_runpod_billing() -> RunpodBilling {
-    let args = vec!["user".to_string()];
-    let Ok((true, stdout, _)) = run_cmd_with_timeout("runpodctl", &args, Duration::from_secs(6))
-    else {
-        return RunpodBilling::default();
-    };
-    let Ok(v) = serde_json::from_slice::<Value>(&stdout) else {
-        return RunpodBilling::default();
-    };
-    RunpodBilling {
-        balance: v
-            .get("clientBalance")
-            .and_then(|x| x.as_f64())
-            .unwrap_or(0.0),
-        spend_per_hr: v
-            .get("currentSpendPerHr")
-            .and_then(|x| x.as_f64())
-            .unwrap_or(0.0),
-        available: true,
+pub fn fetch_provider_costs(root: &Path, hosts: &[HostProfile]) -> HashMap<String, f64> {
+    let mut costs = HashMap::new();
+    if !hosts.iter().any(|h| h.ephemeral) {
+        return costs;
     }
+    let providers_dir = root.join("scripts/providers");
+    let Ok(entries) = fs::read_dir(&providers_dir) else {
+        return costs;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("sh") {
+            continue;
+        }
+        let args = vec![p.to_string_lossy().into_owned(), "billing".to_string()];
+        let Ok((true, stdout, _)) = run_cmd_with_timeout("bash", &args, Duration::from_secs(6))
+        else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_slice::<Value>(&stdout) else {
+            continue;
+        };
+        if let Some(pods_obj) = v.get("pods").and_then(|x| x.as_object()) {
+            for (alias, rate) in pods_obj {
+                if let Some(c) = rate.as_f64() {
+                    costs.insert(alias.clone(), c);
+                }
+            }
+        }
+    }
+    costs
 }
 
 pub fn fetch_log_tail(host: &HostProfile, fname: &str, lines: usize) -> Vec<String> {
