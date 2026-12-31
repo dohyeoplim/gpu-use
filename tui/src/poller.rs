@@ -12,6 +12,7 @@ pub struct GpuInfo {
     pub mem_used_mb: u64,
     pub mem_total_mb: u64,
     pub util_pct: u8,
+    pub temp_c: Option<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -136,12 +137,14 @@ fn parse_gpu_status(host: &HostProfile, raw: &str) -> HostSnapshot {
                     let mem_used_mb = g.get("mem_used").and_then(|x| x.as_u64()).unwrap_or(0);
                     let mem_total_mb = g.get("mem_total").and_then(|x| x.as_u64()).unwrap_or(1);
                     let util_pct = g.get("util").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+                    let temp_c = g.get("temp").and_then(|x| x.as_u64()).map(|x| x as u8);
                     gpus.push(GpuInfo {
                         index,
                         name,
                         mem_used_mb,
                         mem_total_mb,
                         util_pct,
+                        temp_c,
                     });
                 }
             }
@@ -178,12 +181,14 @@ fn parse_gpu_status(host: &HostProfile, raw: &str) -> HostSnapshot {
                 let mem_used_mb = parts[2].parse::<u64>().unwrap_or(0);
                 let mem_total_mb = parts[3].parse::<u64>().unwrap_or(1);
                 let util_pct = parts[4].parse::<u8>().unwrap_or(0);
+                let temp_c = parts.get(5).and_then(|s| s.parse::<u8>().ok());
                 gpus.push(GpuInfo {
                     index,
                     name,
                     mem_used_mb,
                     mem_total_mb,
                     util_pct,
+                    temp_c,
                 });
             }
         }
@@ -206,8 +211,10 @@ fn probe_single_host(host: HostProfile) -> (HostSnapshot, Vec<JobEntry>) {
         "if [ -f \"$HOME/bin/gpu-guard.py\" ]; then \
             GPU_MAX_PER_USER={} python3 \"$HOME/bin/gpu-guard.py\" status --json; \
          else \
-            nvidia-smi --query-gpu=index,name,memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits; \
+            nvidia-smi --query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu --format=csv,noheader,nounits; \
          fi; \
+         printf '\\n__GPU_TUI_TEMPS__\\n'; \
+         nvidia-smi --query-gpu=index,temperature.gpu --format=csv,noheader,nounits 2>/dev/null || true; \
          printf '\\n__GPU_TUI_JOBS__\\n'; \
          if [ -f \"$HOME/bin/gpu-logs.py\" ]; then \
             python3 \"$HOME/bin/gpu-logs.py\" --picker 2>/dev/null || true; \
@@ -217,11 +224,25 @@ fn probe_single_host(host: HostProfile) -> (HostSnapshot, Vec<JobEntry>) {
 
     match run_ssh(&host, &status_cmd, 4) {
         Ok(out) => {
-            let (gpu_part, jobs_part) = match out.split_once("__GPU_TUI_JOBS__") {
+            let (gpu_and_temps, jobs_part) = match out.split_once("__GPU_TUI_JOBS__") {
                 Some((a, b)) => (a, b),
                 None => (out.as_str(), ""),
             };
-            let snap = parse_gpu_status(&host, gpu_part);
+            let (gpu_part, temps_part) = match gpu_and_temps.split_once("__GPU_TUI_TEMPS__") {
+                Some((a, b)) => (a, b),
+                None => (gpu_and_temps, ""),
+            };
+            let mut snap = parse_gpu_status(&host, gpu_part);
+            for line in temps_part.lines() {
+                let mut cols = line.split(',').map(|s| s.trim());
+                if let (Some(idx_s), Some(t_s)) = (cols.next(), cols.next()) {
+                    if let (Ok(idx), Ok(tc)) = (idx_s.parse::<usize>(), t_s.parse::<u8>()) {
+                        if let Some(g) = snap.gpus.iter_mut().find(|g| g.index == idx) {
+                            g.temp_c = Some(tc);
+                        }
+                    }
+                }
+            }
             let mut jobs = Vec::new();
             for row in jobs_part.lines() {
                 let row = row.trim();

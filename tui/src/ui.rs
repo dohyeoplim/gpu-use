@@ -116,6 +116,16 @@ pub struct RenderMetrics {
     pub jobs_area: Rect,
 }
 
+fn temp_color(temp_c: u8, p: &Palette) -> Color {
+    if temp_c >= 75 {
+        p.err
+    } else if temp_c >= 58 {
+        p.warn
+    } else {
+        p.ok
+    }
+}
+
 fn bar_string(pct: u8, width: usize) -> String {
     let filled = ((pct as usize) * width + 50) / 100;
     let filled = filled.min(width);
@@ -251,7 +261,7 @@ fn render_header(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) {
 
 fn render_machines(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette, compact: bool) {
     let mut lines: Vec<Line> = Vec::new();
-    let bar_w = if compact { 8 } else { 10 };
+    let bar_w = if compact { 6 } else { 8 };
 
     if view.hosts.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -264,7 +274,7 @@ fn render_machines(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette, c
                 let err = h.error.as_deref().unwrap_or("offline");
                 lines.push(Line::from(vec![
                     Span::styled(
-                        format!("{:<10} ", h.alias),
+                        format!("{:<9} ", h.alias),
                         Style::default().fg(p.err).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled("OFFLINE ", Style::default().fg(p.err)),
@@ -275,46 +285,74 @@ fn render_machines(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette, c
             if h.gpus.len() > 2 {
                 let idle_cnt = h.gpus.iter().filter(|g| g.mem_used_mb < 200).count();
                 let max_u = h.gpus.iter().map(|g| g.util_pct).max().unwrap_or(0);
-                let disk_s = h
-                    .disk_free_gb
-                    .map(|d| format!(" {d}G"))
-                    .unwrap_or_default();
-                lines.push(Line::from(vec![
+                let max_t = h.gpus.iter().filter_map(|g| g.temp_c).max();
+                let used_mb: u64 = h.gpus.iter().map(|g| g.mem_used_mb).sum();
+                let tot_mb: u64 = h.gpus.iter().map(|g| g.mem_total_mb).sum();
+                let vram_pct = ((used_mb.saturating_mul(100)) / tot_mb.max(1)).min(100) as u8;
+                let mut spans = vec![
                     Span::styled(
-                        format!("{:<10} ", h.alias),
+                        format!("{:<9} ", h.alias),
                         Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(format!("{}x ", h.gpus.len()), Style::default().fg(p.text)),
                     Span::styled(
-                        format!("idle:{idle_cnt} me:{}/{} ", h.my_used, h.max_gpus),
+                        format!("idle:{idle_cnt}/{} ", h.gpus.len()),
                         Style::default().fg(p.ok),
                     ),
+                    Span::styled("U ", Style::default().fg(p.muted)),
                     Span::styled(
-                        format!("[{}] {:>3}%{disk_s}", bar_string(max_u, bar_w), max_u),
+                        format!("{} {:>2}% ", bar_string(max_u, bar_w), max_u),
                         Style::default().fg(util_color(max_u, p)),
                     ),
-                ]));
+                    Span::styled("V ", Style::default().fg(p.muted)),
+                    Span::styled(
+                        format!("{} {:>2}% ", bar_string(vram_pct, bar_w), vram_pct),
+                        Style::default().fg(util_color(vram_pct, p)),
+                    ),
+                ];
+                if let Some(tc) = max_t {
+                    spans.push(Span::styled(
+                        format!("{tc:>2}°C"),
+                        Style::default().fg(temp_color(tc, p)),
+                    ));
+                }
+                lines.push(Line::from(spans));
             } else {
                 for g in &h.gpus {
                     let used_g = g.mem_used_mb as f64 / 1024.0;
                     let tot_g = g.mem_total_mb as f64 / 1024.0;
+                    let vram_pct =
+                        ((g.mem_used_mb.saturating_mul(100)) / g.mem_total_mb.max(1)).min(100) as u8;
                     let tag = if h.ephemeral { p.ephemeral } else { p.accent };
-                    lines.push(Line::from(vec![
+                    let mut spans = vec![
                         Span::styled(
-                            format!("{:<10} ", h.alias),
+                            format!("{:<9} ", h.alias),
                             Style::default().fg(tag).add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(format!("g{} ", g.index), Style::default().fg(p.muted)),
+                        Span::styled("U ", Style::default().fg(p.muted)),
                         Span::styled(
-                            format!("[{}] {:>3}% ", bar_string(g.util_pct, bar_w), g.util_pct),
+                            format!("{} {:>3}% ", bar_string(g.util_pct, bar_w), g.util_pct),
                             Style::default().fg(util_color(g.util_pct, p)),
+                        ),
+                        Span::styled("V ", Style::default().fg(p.muted)),
+                        Span::styled(
+                            format!("{} ", bar_string(vram_pct, bar_w)),
+                            Style::default().fg(util_color(vram_pct, p)),
                         ),
                         Span::styled(
                             format!("{used_g:>4.1}/{tot_g:.0}G "),
                             Style::default().fg(p.text),
                         ),
-                        Span::styled(g.name.clone(), Style::default().fg(p.muted)),
-                    ]));
+                    ];
+                    if let Some(tc) = g.temp_c {
+                        spans.push(Span::styled(
+                            format!("{tc:>2}°C"),
+                            Style::default()
+                                .fg(temp_color(tc, p))
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                    }
+                    lines.push(Line::from(spans));
                 }
             }
         }
@@ -393,21 +431,6 @@ fn render_jobs(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-fn estimate_wrapped_lines(lines: &[&String], inner_w: usize) -> usize {
-    let w = inner_w.max(1);
-    lines
-        .iter()
-        .map(|l| {
-            let chars = l.chars().count();
-            if chars == 0 {
-                1
-            } else {
-                (chars + w - 1) / w
-            }
-        })
-        .sum()
-}
-
 fn render_logs(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) -> u16 {
     let title = if let Some(job) = view.jobs.get(view.selected_job) {
         let mode = if view.follow { "FOLLOW" } else { "SCROLL" };
@@ -453,16 +476,6 @@ fn render_logs(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) -> u1
         })
         .collect();
 
-    let inner_w = area.width.saturating_sub(2) as usize;
-    let inner_h = area.height.saturating_sub(2) as usize;
-    let total_rows = estimate_wrapped_lines(&matched, inner_w);
-    let max_scroll = total_rows.saturating_sub(inner_h).min(u16::MAX as usize) as u16;
-    let scroll_y = if view.follow {
-        max_scroll
-    } else {
-        view.log_scroll.min(max_scroll)
-    };
-
     let block = Block::default()
         .title(Span::styled(
             title,
@@ -471,10 +484,18 @@ fn render_logs(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) -> u1
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border_col));
 
-    let para = Paragraph::new(styled_lines)
-        .block(block)
-        .wrap(Wrap { trim: false })
-        .scroll((scroll_y, 0));
+    let inner_w = area.width.saturating_sub(2).max(1);
+    let inner_h = area.height.saturating_sub(2) as usize;
+    let para_base = Paragraph::new(styled_lines).wrap(Wrap { trim: false });
+    let total_rows = para_base.line_count(inner_w);
+    let max_scroll = total_rows.saturating_sub(inner_h).min(u16::MAX as usize) as u16;
+    let scroll_y = if view.follow {
+        max_scroll
+    } else {
+        view.log_scroll.min(max_scroll)
+    };
+
+    let para = para_base.block(block).scroll((scroll_y, 0));
     frame.render_widget(para, area);
     max_scroll
 }
