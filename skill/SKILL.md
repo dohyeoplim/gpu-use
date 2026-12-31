@@ -84,19 +84,19 @@ gpu-nas runs -n 20
 
 ```bash
 gpu-runpod stock                                          # live balance + US/CA GPU stock and $/hr
-gpu-runpod status                                         # live balance + active/stopped pods
-gpu-runpod up [--gpu "<gpu_id>"] [--dc "US-NC-2,US-NC-3"] [--disk 100] [--vol 30] [--min-mbps 25] \
-  [--extra-pkgs "pkg1 pkg2"] [--setup-hook scripts/fetch.sh] --yes
-gpu-runpod sync                                           # push code allowlist to active pod
-gpu-runpod run [--no-auto-stop] [--no-watchdog] [--max-min 180] [--nas-backup <subpath>] <session> -- <command...>
-gpu-runpod logs <session> [lines]                         # non-interactive GPU util + tail of run log
-gpu-runpod pull <subpath> [local_dir] [--no-nas]          # pull /workspace/outputs/<subpath> and archive to NAS
-gpu-runpod finish <subpath>                               # pull, archive to NAS, and delete pod
-gpu-runpod down                                           # delete active pod and disable runpod host
+gpu-runpod status                                         # live balance + all pods with slot & watchdog state
+gpu-runpod [--name <slot>] up [--gpu "<gpu_id>"] [--dc "US-NC-2,US-NC-3"] [--disk 100] [--vol 30] \
+  [--min-mbps 25] [--extra-pkgs "pkg1 pkg2"] [--setup-hook scripts/fetch.sh] --yes
+gpu-runpod [--name <slot>] sync                           # push code allowlist to target pod slot
+gpu-runpod [--name <slot>] run [--no-auto-stop] [--no-watchdog] [--max-min 180] [--nas-backup <subpath>] <session> -- <command...>
+gpu-runpod [--name <slot>] logs <session> [lines]         # non-interactive GPU util + tail of run log
+gpu-runpod [--name <slot>] pull <subpath> [local_dir] [--no-nas]
+gpu-runpod [--name <slot>] finish <subpath>               # pull, archive to NAS, and delete pod slot
+gpu-runpod [--name <slot>] down [--all]                   # delete one pod slot or all tracked slots
 ```
 
 - **Defaults & flags**: `gpu-runpod up` defaults to `NVIDIA RTX PRO 6000 Blackwell Server Edition` (96 GB; check live `$/hr` via `gpu-runpod stock`), template `runpod-torch-v280`, internal CUDA floor `12.8`, 100 GB container NVMe (`--disk`), 30 GB `/workspace` volume (`--vol`), US region by default (pass `--dc "CA-..."` for Canada; never deploy to `EUR-IS-*`), and a 25 MB/s IPv4 HuggingFace speed gate. Omitting `--yes` runs a dry-run.
 - **Failure recovery on `up`**: Exit code `42` means the pod failed the speed gate and was auto-deleted (safe to retry with another `--dc`). Any other non-zero exit leaves a live billing pod that must be deleted with `gpu-runpod down` before retrying.
 - **Sync allowlist & dependencies**: `gpu-runpod up` and `sync` detect `<project>` from `basename $PWD` and sync only `pyproject.toml`, `uv.lock`, `requirements.txt`, `src`, `tests`, and `configs` to `/root/Development/<project>` (setting `PYTHONPATH` to `src` and project root). Dependencies are installed from `[project].dependencies` in `pyproject.toml` (or `requirements.txt` if no `pyproject.toml`) plus `--extra-pkgs "<space-separated specs>"` (container `torch`/`torchvision`/`torchaudio` pinned). `--setup-hook <local_script.sh>` streams a local Mac script over SSH into `/root/Development/<project>` with `.runpod_env` sourced.
 - **Paths & NAS backup**: On the pod, `outputs` is symlinked to `/workspace/outputs` (30 GB volume). Jobs should write persistent artifacts to `outputs/<subpath>` and large regeneratable caches to `/tmp` (100 GB NVMe). Pass `--nas-backup <subpath>` (relative to `outputs/`, without a leading `outputs/` prefix) to run `rclone copy` + `rclone check --size-only` to `<nas.remote_root>/<project>/outputs/<subpath>` (only the `[nas]` section of `~/.config/rclone/rclone.conf` is forwarded).
-- **Watchdog & multi-step runs**: Only one active pod is tracked globally in `~/.cache/gpu-use/runpod_active.env`. All `gpu-runpod run` flags must precede `<session> -- <command...>`, and `run` auto-syncs code. On verified NAS backup, the detached local Mac watchdog archives logs to `outputs/logs/runpod/` and NAS `<project>/logs/runpod/` and deletes the pod. On failure, OOM, `--max-min` deadline, or missing `--nas-backup`, it **stops** the pod and clears local state; check `gpu-runpod status` and run `runpodctl pod delete <id>` after recovery. For intermediate jobs on the same pod, pass `--no-auto-stop --no-watchdog`.
+- **Multi-pod parallel runs & watchdogs**: Pass `--name <slot>` (e.g. `--name qwen3`, `--name internvl`) to run multiple concurrent Runpod pods in parallel at identical total dollar cost and 1/N wall-clock time. Each named slot stores its own state in `~/.cache/gpu-use/runpod_<slot>.env`, registers `runpod-<slot>` in `gpu-host` (visible in `gpu-logs ui`, `gpu-logs --all-hosts`, and `gpu-status --all`), and spawns an independent session-detached local watchdog (`start_new_session=True`) that verifies NAS archival, archives logs to `outputs/logs/runpod/` and NAS `<project>/logs/runpod/`, and deletes only its own pod slot when done (or stops it on failure/OOM/`--max-min`). Give each concurrent pod a distinct `--nas-backup <subpath>` (e.g. `exp/qwen3`, `exp/internvl`) so parallel `rclone check` runs never contend. Omitting `--name` uses the `default` slot (`runpod_active.env`, host alias `runpod`). Use `gpu-runpod down --all` to tear down all tracked slots. For intermediate jobs on the same pod slot, pass `--no-auto-stop --no-watchdog`.

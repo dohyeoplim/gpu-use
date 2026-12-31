@@ -16,6 +16,7 @@ DELETE_ON_VERIFIED="$6"
 LOCAL_LOG_DIR="$7"
 NAS_LOG_URI="$8"
 STATE_FILE="${9:-$HOME/.cache/gpu-use/runpod_active.env}"
+HOST_ALIAS="${10:-runpod}"
 
 SSH_KEY="${RUNPOD_SSH_KEY:-$HOME/.ssh/id_ed25519}"
 KNOWN_HOSTS_FILE="${RUNPOD_KNOWN_HOSTS:-/tmp/runpod_known_hosts}"
@@ -30,7 +31,7 @@ log() {
 cleanup_local_state() {
   if [[ -f "$STATE_FILE" ]] && grep -q "^POD_ID=${POD_ID}$" "$STATE_FILE" 2>/dev/null; then
     if command -v gpu-host >/dev/null 2>&1; then
-      gpu-host set runpod --disable >/dev/null 2>&1 || true
+      gpu-host set "$HOST_ALIAS" --disable >/dev/null 2>&1 || true
     fi
     rm -f "$STATE_FILE"
   fi

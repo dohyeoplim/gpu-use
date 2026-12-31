@@ -9,9 +9,28 @@ source "${SCRIPT_DIR}/_common.sh"
 
 STATE_DIR="${HOME}/.cache/gpu-use"
 mkdir -p "$STATE_DIR"
+POD_SLOT="default"
 STATE_FILE="${STATE_DIR}/runpod_active.env"
+HOST_ALIAS="runpod"
 SSH_KEY="${RUNPOD_SSH_KEY:-$HOME/.ssh/id_ed25519}"
 KNOWN_HOSTS_FILE="${RUNPOD_KNOWN_HOSTS:-/tmp/runpod_known_hosts}"
+
+set_pod_slot() {
+  local slot="${1:-default}"
+  if [[ -z "$slot" || "$slot" == "default" ]]; then
+    POD_SLOT="default"
+    STATE_FILE="${STATE_DIR}/runpod_active.env"
+    HOST_ALIAS="runpod"
+    return 0
+  fi
+  if [[ ! "$slot" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+    echo "Invalid --name slot '${slot}' (allowed: a-zA-Z0-9_-)." >&2
+    exit 2
+  fi
+  POD_SLOT="$slot"
+  STATE_FILE="${STATE_DIR}/runpod_${slot}.env"
+  HOST_ALIAS="runpod-${slot}"
+}
 
 resolve_nas_prefix() {
   local proj="$1"
@@ -36,20 +55,20 @@ usage() {
   cat <<'EOF'
 Usage:
   gpu-runpod stock
-  gpu-runpod up [--gpu "<gpu_id>"] [--dc "<dc_ids>"] [--disk 100] [--vol 30] [--min-mbps 25] [--project <name>] [--extra-pkgs "..."] [--setup-hook <script.sh>] [--yes]
-  gpu-runpod sync [--project <name>]
-  gpu-runpod run [--no-auto-stop] [--no-watchdog] [--max-min 180] [--nas-backup <outputs_subpath>] [--nas-root <path>] [--project <name>] <session> -- <command...>
-  gpu-runpod logs <session> [lines]
-  gpu-runpod pull <remote_outputs_subpath> [local_dir] [--no-nas] [--nas-root <path>] [--project <name>]
-  gpu-runpod finish <remote_outputs_subpath> [--nas-root <path>] [--project <name>]
+  gpu-runpod [--name <slot>] up [--gpu "<gpu_id>"] [--dc "<dc_ids>"] [--disk 100] [--vol 30] [--min-mbps 25] [--project <name>] [--extra-pkgs "..."] [--setup-hook <script.sh>] [--yes]
+  gpu-runpod [--name <slot>] sync [--project <name>]
+  gpu-runpod [--name <slot>] run [--no-auto-stop] [--no-watchdog] [--max-min 180] [--nas-backup <outputs_subpath>] [--nas-root <path>] [--project <name>] <session> -- <command...>
+  gpu-runpod [--name <slot>] logs <session> [lines]
+  gpu-runpod [--name <slot>] pull <remote_outputs_subpath> [local_dir] [--no-nas] [--nas-root <path>] [--project <name>]
+  gpu-runpod [--name <slot>] finish <remote_outputs_subpath> [--nas-root <path>] [--project <name>]
   gpu-runpod status
-  gpu-runpod down
+  gpu-runpod [--name <slot>] down [--all]
 EOF
 }
 
 load_state() {
   if [[ ! -f "$STATE_FILE" ]]; then
-    echo "No active Runpod state at ${STATE_FILE}. Run 'gpu-runpod up --yes' first." >&2
+    echo "No active Runpod state for slot '${POD_SLOT}' at ${STATE_FILE}. Run 'gpu-runpod up --yes' first." >&2
     exit 1
   fi
   # shellcheck disable=SC1090
@@ -130,10 +149,16 @@ cmd_up() {
       --project) proj_name="$2"; shift 2 ;;
       --extra-pkgs) extra_pkgs="$2"; shift 2 ;;
       --setup-hook) setup_hook="$2"; shift 2 ;;
+      --name|-N) set_pod_slot "$2"; shift 2 ;;
       --yes) confirm=1; shift ;;
       *) echo "Unknown flag: $1" >&2; exit 2 ;;
     esac
   done
+
+  local pod_display_name="$proj_name"
+  if [[ "$POD_SLOT" != "default" ]]; then
+    pod_display_name="${proj_name}-${POD_SLOT}"
+  fi
 
   local price_info
   price_info="$(runpodctl gpu list --include-unavailable | python3 -c "
@@ -149,7 +174,7 @@ print('unknown')
 
   local create_args=(
     pod create
-    --name "$proj_name"
+    --name "$pod_display_name"
     --template-id "$template_id"
     --gpu-id "$gpu_id"
     --min-cuda-version 12.8
@@ -166,6 +191,7 @@ print('unknown')
 
   if [[ "$confirm" -ne 1 ]]; then
     echo "Dry-run (pass --yes to provision):"
+    echo "  Slot     : ${POD_SLOT} (host alias: ${HOST_ALIAS})"
     echo "  Project  : ${proj_name} (${PWD})"
     echo "  GPU      : ${gpu_id} (\$${price_info}/hr Secure)"
     echo "  Template : ${template_id} | CUDA >= 12.8 | Disk ${disk_gb}GB + Vol ${vol_gb}GB"
@@ -178,7 +204,7 @@ print('unknown')
     local existing_id
     existing_id="$(grep -E '^POD_ID=' "$STATE_FILE" | head -n 1 | cut -d= -f2 || true)"
     if [[ -n "$existing_id" ]] && runpodctl pod get "$existing_id" >/dev/null 2>&1; then
-      echo "Refusing to create a new pod: active pod ${existing_id} still exists. Run 'gpu-runpod down' first." >&2
+      echo "Refusing to create a new pod in slot '${POD_SLOT}': active pod ${existing_id} still exists. Use another --name <slot> or run 'gpu-runpod --name ${POD_SLOT} down' first." >&2
       exit 1
     fi
     rm -f "$STATE_FILE"
@@ -215,9 +241,9 @@ PY
     echo "ERROR missing ssh info for pod ${POD_ID}; saved to ${STATE_FILE}. Delete with: gpu-runpod down" >&2
     exit 1
   fi
-  echo "Pod ready: id=${POD_ID} dc=${POD_DC} ssh=root@${POD_IP}:${POD_PORT}"
+  echo "Pod ready: slot=${POD_SLOT} alias=${HOST_ALIAS} id=${POD_ID} dc=${POD_DC} ssh=root@${POD_IP}:${POD_PORT}"
   if command -v gpu-host >/dev/null 2>&1; then
-    gpu-host set runpod --ssh-host "$POD_IP" --ssh-port "$POD_PORT" --ssh-user root --ephemeral --enable >/dev/null || true
+    gpu-host set "$HOST_ALIAS" --ssh-host "$POD_IP" --ssh-port "$POD_PORT" --ssh-user root --ephemeral --enable >/dev/null || true
   fi
 
   set +e
@@ -228,25 +254,27 @@ PY
     echo "Auto-deleting slow pod ${POD_ID} (dc=${POD_DC})..." >&2
     runpodctl pod delete "$POD_ID" >/dev/null || true
     if command -v gpu-host >/dev/null 2>&1; then
-      gpu-host set runpod --disable >/dev/null || true
+      gpu-host set "$HOST_ALIAS" --disable >/dev/null || true
     fi
     rm -f "$STATE_FILE"
     exit 42
   elif [[ "$rc" -ne 0 ]]; then
-    echo "Bootstrap failed (rc=${rc}); pod ${POD_ID} is still running. Delete with: gpu-runpod down" >&2
+    echo "Bootstrap failed (rc=${rc}); pod ${POD_ID} is still running. Delete with: gpu-runpod --name ${POD_SLOT} down" >&2
     exit "$rc"
   fi
 }
 
 cmd_sync() {
-  load_state
-  local proj_name="${POD_PROJECT:-$(basename "$PWD")}"
+  local proj_name=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      --name|-N) set_pod_slot "$2"; shift 2 ;;
       --project) proj_name="$2"; shift 2 ;;
       *) shift ;;
     esac
   done
+  load_state
+  proj_name="${proj_name:-${POD_PROJECT:-$(basename "$PWD")}}"
   local sync_items=()
   for cand in pyproject.toml uv.lock requirements.txt src tests configs; do
     [[ -e "${PWD}/${cand}" ]] && sync_items+=("$cand")
@@ -261,14 +289,14 @@ cmd_sync() {
 }
 
 cmd_run() {
-  load_state
   local auto_stop=1
   local use_watchdog=1
   local max_min=180
   local nas_backup=""
-  local proj_name="${POD_PROJECT:-$(basename "$PWD")}"
+  local proj_name=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      --name|-N) set_pod_slot "$2"; shift 2 ;;
       --no-auto-stop) auto_stop=0; shift ;;
       --no-watchdog) use_watchdog=0; shift ;;
       --max-min) max_min="$2"; shift 2 ;;
@@ -278,6 +306,8 @@ cmd_run() {
       *) break ;;
     esac
   done
+  load_state
+  proj_name="${proj_name:-${POD_PROJECT:-$(basename "$PWD")}}"
   if [[ $# -lt 3 ]]; then
     echo "Usage: gpu-runpod run [--no-auto-stop] [--no-watchdog] [--max-min 180] [--nas-backup <subpath>] <session> -- <command...>" >&2
     exit 2
@@ -319,35 +349,48 @@ p = subprocess.Popen(
 print(p.pid)
 ' "${SCRIPT_DIR}/_runpod_watchdog.sh" \
       "$POD_ID" "$POD_IP" "$POD_PORT" "$session" "$max_min" "$del_flag" \
-      "${PWD}/outputs/logs/runpod" "$nas_log_base" "$STATE_FILE")"
+      "${PWD}/outputs/logs/runpod" "$nas_log_base" "$STATE_FILE" "$HOST_ALIAS")"
     printf '%s\n' "$wd_pid" > "/tmp/runpod_watchdog_${POD_ID}.pid"
-    echo "Local watchdog started (pid=${wd_pid}, max=${max_min}m, auto_delete_on_nas_verify=${del_flag}, log=/tmp/runpod_watchdog_${POD_ID}_${session}.log)"
+    echo "Local watchdog started (slot=${POD_SLOT}, pid=${wd_pid}, max=${max_min}m, auto_delete_on_nas_verify=${del_flag}, log=/tmp/runpod_watchdog_${POD_ID}_${session}.log)"
   fi
 }
 
 cmd_logs() {
+  local session=""
+  local lines="40"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name|-N) set_pod_slot "$2"; shift 2 ;;
+      *)
+        if [[ -z "$session" ]]; then session="$1"; else lines="$1"; fi
+        shift ;;
+    esac
+  done
+  [[ -n "$session" ]] || { echo "Usage: gpu-runpod [--name <slot>] logs <session> [lines]" >&2; exit 2; }
   load_state
-  local session="${1:?session name required}"
-  local lines="${2:-40}"
   ssh "${SSH_OPTS[@]}" "root@${POD_IP}" \
     "nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader; echo '---'; tail -n $(printf '%q' "$lines") /workspace/outputs/$(printf '%q' "$session").log 2>/dev/null || echo 'no log yet'"
 }
 
 cmd_pull() {
-  load_state
-  local remote_sub="${1:?remote subpath under /workspace/outputs required}"
-  shift
+  local remote_sub=""
   local local_dir=""
   local to_nas=1
-  local proj_name="${POD_PROJECT:-$(basename "$PWD")}"
+  local proj_name=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      --name|-N) set_pod_slot "$2"; shift 2 ;;
       --no-nas) to_nas=0; shift ;;
       --nas-root) export GPU_NAS_ROOT="${2#/}"; GPU_NAS_ROOT="${GPU_NAS_ROOT%/}"; shift 2 ;;
       --project) proj_name="$2"; shift 2 ;;
-      *) local_dir="$1"; shift ;;
+      *)
+        if [[ -z "$remote_sub" ]]; then remote_sub="$1"; else local_dir="$1"; fi
+        shift ;;
     esac
   done
+  [[ -n "$remote_sub" ]] || { echo "Usage: gpu-runpod [--name <slot>] pull <remote_outputs_subpath> [local_dir]" >&2; exit 2; }
+  load_state
+  proj_name="${proj_name:-${POD_PROJECT:-$(basename "$PWD")}}"
   remote_sub="${remote_sub#/}"
   remote_sub="${remote_sub%/}"
   if [[ -z "$local_dir" ]]; then
@@ -375,26 +418,48 @@ cmd_pull() {
 }
 
 cmd_finish() {
-  local remote_sub="${1:?remote subpath under /workspace/outputs required}"
-  shift
-  cmd_pull "$remote_sub" "$@"
+  cmd_pull "$@"
   cmd_down
 }
 
 cmd_status() {
   runpodctl user | python3 -c "import json,sys; u=json.load(sys.stdin); print(f'Balance: \${u.get(\"clientBalance\",0):.2f}  Spend/hr: \${u.get(\"currentSpendPerHr\",0):.2f}')"
-  runpodctl pod list | python3 -c "
-import json, sys
-pods = json.load(sys.stdin)
+  local pods_json
+  pods_json="$(runpodctl pod list)"
+  python3 - "$pods_json" "$STATE_DIR" <<'PY'
+import glob, json, os, sys
+pods = json.loads(sys.argv[1])
+state_dir = sys.argv[2]
+slot_by_id = {}
+for path in sorted(glob.glob(os.path.join(state_dir, "runpod_*.env"))):
+    base = os.path.basename(path)
+    slot = "default" if base == "runpod_active.env" else base[len("runpod_"):-len(".env")]
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("POD_ID="):
+                pid = line.split("=", 1)[1].strip().strip("'\"")
+                slot_by_id[pid] = slot
 if not pods:
-    print('Active pods: 0')
+    print("Active pods: 0")
 else:
     for p in pods:
-        print(f\"Pod {p.get('id')} | {p.get('name')} | {p.get('desiredStatus')} | \${p.get('costPerHr', 0):.2f}/hr | dc={(p.get('machine') or {}).get('dataCenterId','')}\")
-"
+        pid = p.get("id", "")
+        slot = slot_by_id.get(pid, "-")
+        wd_file = f"/tmp/runpod_watchdog_{pid}.pid"
+        wd_st = "none"
+        if os.path.exists(wd_file):
+            try:
+                wpid = int(open(wd_file).read().strip())
+                os.kill(wpid, 0)
+                wd_st = f"alive({wpid})"
+            except Exception:
+                wd_st = "dead"
+        dc = (p.get("machine") or {}).get("dataCenterId", "")
+        print(f"Pod {pid} | slot={slot} | {p.get('name')} | {p.get('desiredStatus')} | ${p.get('costPerHr', 0):.2f}/hr | wd={wd_st} | dc={dc}")
+PY
 }
 
-cmd_down() {
+_delete_single_slot() {
   load_state
   stop_pod_watchdog "$POD_ID"
   runpodctl pod delete "$POD_ID" || echo "Note: pod ${POD_ID} may already be deleted." >&2
@@ -402,11 +467,50 @@ cmd_down() {
     ssh-keygen -R "[${POD_IP}]:${POD_PORT}" -f "$KNOWN_HOSTS_FILE" >/dev/null 2>&1 || true
   fi
   if command -v gpu-host >/dev/null 2>&1; then
-    gpu-host set runpod --disable >/dev/null || true
+    gpu-host set "$HOST_ALIAS" --disable >/dev/null || true
   fi
   rm -f "$STATE_FILE"
-  echo "Deleted pod ${POD_ID}"
+  echo "Deleted pod ${POD_ID} (slot=${POD_SLOT}, alias=${HOST_ALIAS})"
 }
+
+cmd_down() {
+  local all_slots=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name|-N) set_pod_slot "$2"; shift 2 ;;
+      --all) all_slots=1; shift ;;
+      *) echo "Unknown flag: $1" >&2; exit 2 ;;
+    esac
+  done
+  if [[ "$all_slots" -eq 1 ]]; then
+    local found=0
+    local f
+    for f in "${STATE_DIR}"/runpod_*.env; do
+      [[ -f "$f" ]] || continue
+      found=1
+      local base slot
+      base="$(basename "$f")"
+      if [[ "$base" == "runpod_active.env" ]]; then
+        slot="default"
+      else
+        slot="${base#runpod_}"
+        slot="${slot%.env}"
+      fi
+      set_pod_slot "$slot"
+      _delete_single_slot
+    done
+    [[ "$found" -eq 1 ]] || echo "No tracked Runpod slots found."
+    return 0
+  fi
+  _delete_single_slot
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --name|-N) set_pod_slot "$2"; shift 2 ;;
+    *) break ;;
+  esac
+done
 
 sub="${1:-}"
 shift || true
