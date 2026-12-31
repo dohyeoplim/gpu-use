@@ -25,13 +25,6 @@ impl ThemeMode {
             ThemeMode::Light => ThemeMode::Dark,
         }
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            ThemeMode::Dark => "DARK",
-            ThemeMode::Light => "LIGHT",
-        }
-    }
 }
 
 struct Palette {
@@ -237,28 +230,11 @@ fn render_header(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) {
             format!(" hosts {online_cnt}/{} | run {run_cnt} ", view.hosts.len()),
             Style::default().fg(p.bar_fg),
         ),
+        Span::styled(
+            format!("| {}", view.last_refresh),
+            Style::default().fg(p.muted),
+        ),
     ];
-
-    if view.billing.available {
-        let rate_style = if view.billing.spend_per_hr > 0.01 {
-            Style::default().fg(p.warn).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(p.ok)
-        };
-        spans.push(Span::styled("| ", Style::default().fg(p.muted)));
-        spans.push(Span::styled(
-            format!(
-                "${:.2} (${:.2}/h) ",
-                view.billing.balance, view.billing.spend_per_hr
-            ),
-            rate_style,
-        ));
-    }
-
-    spans.push(Span::styled(
-        format!("| {} | {}", view.theme.label(), view.last_refresh),
-        Style::default().fg(p.muted),
-    ));
 
     if let Some((msg, is_err)) = &view.alert_msg {
         let bg = if *is_err { p.err } else { p.ok };
@@ -384,16 +360,26 @@ fn render_machines(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette, c
         }
     }
 
-    let m_title = if view.expand_multi_gpu {
-        " Machines (expanded) "
-    } else {
-        " Machines (e:expand) "
-    };
+    let mut title_spans = vec![Span::styled(
+        " Machines ",
+        Style::default().fg(p.text).add_modifier(Modifier::BOLD),
+    )];
+    if view.billing.available && view.hosts.iter().any(|h| h.ephemeral) {
+        let rate_col = if view.billing.spend_per_hr > 0.01 {
+            p.warn
+        } else {
+            p.ok
+        };
+        title_spans.push(Span::styled(
+            format!(
+                "${:.2} (${:.2}/h) ",
+                view.billing.balance, view.billing.spend_per_hr
+            ),
+            Style::default().fg(rate_col).add_modifier(Modifier::BOLD),
+        ));
+    }
     let block = Block::default()
-        .title(Span::styled(
-            m_title,
-            Style::default().fg(p.text).add_modifier(Modifier::BOLD),
-        ))
+        .title(Line::from(title_spans))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(p.border));
     frame.render_widget(Paragraph::new(lines).block(block), area);
