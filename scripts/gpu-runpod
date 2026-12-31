@@ -290,7 +290,7 @@ cmd_sync() {
 
 cmd_run() {
   local auto_stop=1
-  local use_watchdog=1
+  local use_watchdog=0
   local max_min=180
   local nas_backup=""
   local proj_name=""
@@ -298,6 +298,7 @@ cmd_run() {
     case "$1" in
       --name|-N) set_pod_slot "$2"; shift 2 ;;
       --no-auto-stop) auto_stop=0; shift ;;
+      --local-watchdog) use_watchdog=1; shift ;;
       --no-watchdog) use_watchdog=0; shift ;;
       --max-min) max_min="$2"; shift 2 ;;
       --nas-backup) nas_backup="$2"; shift 2 ;;
@@ -309,7 +310,7 @@ cmd_run() {
   load_state
   proj_name="${proj_name:-${POD_PROJECT:-$(basename "$PWD")}}"
   if [[ $# -lt 3 ]]; then
-    echo "Usage: gpu-runpod run [--no-auto-stop] [--no-watchdog] [--max-min 180] [--nas-backup <subpath>] <session> -- <command...>" >&2
+    echo "Usage: gpu-runpod [--name <slot>] run [--no-auto-stop] [--local-watchdog] [--max-min 180] [--nas-backup <subpath>] <session> -- <command...>" >&2
     exit 2
   fi
   local session="$1"
@@ -323,13 +324,17 @@ cmd_run() {
   nas_base="${nas_proj:+${nas_proj}/outputs}"
   nas_log_base="${nas_proj:+${nas_proj}/logs/runpod}"
 
-  local launch_args=(--project "$proj_name")
+  local launch_args=(--project "$proj_name" --max-min "$max_min")
   [[ "$auto_stop" -eq 1 ]] && launch_args+=(--auto-stop)
   [[ -n "$nas_backup" ]] && launch_args+=(--nas-backup "$nas_backup")
   [[ -n "$nas_base" ]] && launch_args+=(--nas-base "$nas_base")
   [[ -n "$nas_log_base" ]] && launch_args+=(--nas-log-base "$nas_log_base")
 
   "${SCRIPT_DIR}/_runpod_launch.sh" "${launch_args[@]}" "$POD_IP" "$POD_PORT" "$session" "$@"
+
+  if [[ "$auto_stop" -eq 1 ]]; then
+    echo "Pod-autonomous cleanup armed (slot=${POD_SLOT}, max=${max_min}m, self_delete_on_nas_verify=$([[ -n "$nas_backup" && -n "$nas_base" ]] && echo 1 || echo 0))"
+  fi
 
   if [[ "$use_watchdog" -eq 1 ]]; then
     stop_pod_watchdog "$POD_ID"
@@ -426,37 +431,44 @@ cmd_status() {
   runpodctl user | python3 -c "import json,sys; u=json.load(sys.stdin); print(f'Balance: \${u.get(\"clientBalance\",0):.2f}  Spend/hr: \${u.get(\"currentSpendPerHr\",0):.2f}')"
   local pods_json
   pods_json="$(runpodctl pod list)"
-  python3 - "$pods_json" "$STATE_DIR" <<'PY'
+  local stale_aliases
+  stale_aliases="$(python3 - "$pods_json" "$STATE_DIR" <<'PY'
 import glob, json, os, sys
 pods = json.loads(sys.argv[1])
 state_dir = sys.argv[2]
+live_ids = {p.get("id", "") for p in pods}
 slot_by_id = {}
+stale = []
 for path in sorted(glob.glob(os.path.join(state_dir, "runpod_*.env"))):
     base = os.path.basename(path)
     slot = "default" if base == "runpod_active.env" else base[len("runpod_"):-len(".env")]
+    pid = ""
     with open(path, encoding="utf-8") as fh:
         for line in fh:
             if line.startswith("POD_ID="):
                 pid = line.split("=", 1)[1].strip().strip("'\"")
-                slot_by_id[pid] = slot
+    if pid and pid not in live_ids:
+        os.remove(path)
+        stale.append("runpod" if slot == "default" else f"runpod-{slot}")
+    elif pid:
+        slot_by_id[pid] = slot
 if not pods:
-    print("Active pods: 0")
+    print("Active pods: 0", file=sys.stderr)
 else:
     for p in pods:
         pid = p.get("id", "")
         slot = slot_by_id.get(pid, "-")
-        wd_file = f"/tmp/runpod_watchdog_{pid}.pid"
-        wd_st = "none"
-        if os.path.exists(wd_file):
-            try:
-                wpid = int(open(wd_file).read().strip())
-                os.kill(wpid, 0)
-                wd_st = f"alive({wpid})"
-            except Exception:
-                wd_st = "dead"
         dc = (p.get("machine") or {}).get("dataCenterId", "")
-        print(f"Pod {pid} | slot={slot} | {p.get('name')} | {p.get('desiredStatus')} | ${p.get('costPerHr', 0):.2f}/hr | wd={wd_st} | dc={dc}")
+        print(f"Pod {pid} | slot={slot} | {p.get('name')} | {p.get('desiredStatus')} | ${p.get('costPerHr', 0):.2f}/hr | dc={dc}", file=sys.stderr)
+for a in stale:
+    print(a)
 PY
+)"
+  if [[ -n "$stale_aliases" ]] && command -v gpu-host >/dev/null 2>&1; then
+    while IFS= read -r alias_name; do
+      [[ -n "$alias_name" ]] && gpu-host set "$alias_name" --disable >/dev/null 2>&1 || true
+    done <<< "$stale_aliases"
+  fi
 }
 
 _delete_single_slot() {
