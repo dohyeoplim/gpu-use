@@ -10,7 +10,14 @@ _resolve_script_dir() {
   fi
 }
 
-GPU_USE_SCRIPTS_DIR="$(_resolve_script_dir "${BASH_SOURCE[1]:-$0}")"
+_CALLER_DIR="$(_resolve_script_dir "${BASH_SOURCE[1]:-$0}")"
+if [[ -f "${_CALLER_DIR}/_hosts.py" ]]; then
+  GPU_USE_SCRIPTS_DIR="$_CALLER_DIR"
+elif [[ -f "${_CALLER_DIR}/../_hosts.py" ]]; then
+  GPU_USE_SCRIPTS_DIR="$(cd "${_CALLER_DIR}/.." && pwd)"
+else
+  GPU_USE_SCRIPTS_DIR="$(_resolve_script_dir "${BASH_SOURCE[0]}")"
+fi
 GPU_USE_ROOT="$(cd "$GPU_USE_SCRIPTS_DIR/.." && pwd)"
 
 # Preserve explicit env overrides passed by caller.
