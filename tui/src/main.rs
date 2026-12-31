@@ -22,7 +22,7 @@ use crossterm::terminal::{
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
-use config::{load_enabled_hosts, resolve_gpu_use_root, shell_quote, HostProfile};
+use config::{load_enabled_hosts, resolve_gpu_use_root, HostProfile};
 use poller::{
     fetch_log_tail, fetch_runpod_billing, probe_all_hosts, HostSnapshot, JobEntry, RunpodBilling,
 };
@@ -95,31 +95,6 @@ fn save_theme(mode: ThemeMode) {
         };
         let _ = fs::write(p, val);
     }
-}
-
-fn attach_tmux(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    host: &HostProfile,
-    session: &str,
-) -> io::Result<()> {
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        DisableMouseCapture,
-        LeaveAlternateScreen
-    )?;
-    let mut args = host.ssh_args(None, true);
-    let cmd = format!("tmux attach -t {}", shell_quote(session));
-    args.push(host.wrap_remote_cmd(&cmd, true));
-    let _ = Command::new("ssh").args(&args).status();
-    enable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        EnterAlternateScreen,
-        EnableMouseCapture
-    )?;
-    terminal.clear()?;
-    Ok(())
 }
 
 fn main() -> io::Result<()> {
@@ -453,18 +428,6 @@ fn main() -> io::Result<()> {
                             KeyCode::Char('G') => {
                                 follow = true;
                                 log_scroll = last_metrics.max_log_scroll;
-                            }
-                            KeyCode::Char('t') => {
-                                if let Some(job) = jobs.get(selected_job) {
-                                    if !job.session.is_empty() {
-                                        if let Some(h) =
-                                            hosts_cfg.iter().find(|x| x.alias == job.host_alias)
-                                        {
-                                            attach_tmux(&mut terminal, h, &job.session)?;
-                                            let _ = tx_status.send(());
-                                        }
-                                    }
-                                }
                             }
                             _ => {}
                         }

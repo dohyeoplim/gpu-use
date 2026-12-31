@@ -8,7 +8,6 @@ use crate::config::{shell_quote, HostProfile};
 #[derive(Clone, Debug)]
 pub struct GpuInfo {
     pub index: usize,
-    pub name: String,
     pub mem_used_mb: u64,
     pub mem_total_mb: u64,
     pub util_pct: u8,
@@ -21,9 +20,6 @@ pub struct HostSnapshot {
     pub online: bool,
     pub ephemeral: bool,
     pub gpus: Vec<GpuInfo>,
-    pub my_used: usize,
-    pub max_gpus: usize,
-    pub disk_free_gb: Option<u64>,
     pub error: Option<String>,
 }
 
@@ -128,19 +124,12 @@ fn parse_gpu_status(host: &HostProfile, raw: &str) -> HostSnapshot {
             if let Some(arr) = v.get("gpus").and_then(|x| x.as_array()) {
                 for g in arr {
                     let index = g.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
-                    let name = g
-                        .get("name")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("GPU")
-                        .replace("NVIDIA ", "")
-                        .replace("GeForce ", "");
                     let mem_used_mb = g.get("mem_used").and_then(|x| x.as_u64()).unwrap_or(0);
                     let mem_total_mb = g.get("mem_total").and_then(|x| x.as_u64()).unwrap_or(1);
                     let util_pct = g.get("util").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
                     let temp_c = g.get("temp").and_then(|x| x.as_u64()).map(|x| x as u8);
                     gpus.push(GpuInfo {
                         index,
-                        name,
                         mem_used_mb,
                         mem_total_mb,
                         util_pct,
@@ -148,25 +137,11 @@ fn parse_gpu_status(host: &HostProfile, raw: &str) -> HostSnapshot {
                     });
                 }
             }
-            let my_used = v
-                .get("my_total_gpus")
-                .and_then(|x| x.as_array())
-                .map(|a| a.len())
-                .unwrap_or(0);
-            let max_gpus = v
-                .get("max_gpus")
-                .and_then(|x| x.as_u64())
-                .map(|x| x as usize)
-                .unwrap_or(host.max_gpus);
-            let disk_free_gb = v.get("disk_free_gb").and_then(|x| x.as_u64());
             return HostSnapshot {
                 alias: host.alias.clone(),
                 online: true,
                 ephemeral: host.ephemeral,
                 gpus,
-                my_used,
-                max_gpus,
-                disk_free_gb,
                 error: None,
             };
         }
@@ -177,14 +152,12 @@ fn parse_gpu_status(host: &HostProfile, raw: &str) -> HostSnapshot {
         let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
         if parts.len() >= 5 {
             if let Ok(index) = parts[0].parse::<usize>() {
-                let name = parts[1].replace("NVIDIA ", "").replace("GeForce ", "");
                 let mem_used_mb = parts[2].parse::<u64>().unwrap_or(0);
                 let mem_total_mb = parts[3].parse::<u64>().unwrap_or(1);
                 let util_pct = parts[4].parse::<u8>().unwrap_or(0);
                 let temp_c = parts.get(5).and_then(|s| s.parse::<u8>().ok());
                 gpus.push(GpuInfo {
                     index,
-                    name,
                     mem_used_mb,
                     mem_total_mb,
                     util_pct,
@@ -193,15 +166,11 @@ fn parse_gpu_status(host: &HostProfile, raw: &str) -> HostSnapshot {
             }
         }
     }
-    let my_used = gpus.iter().filter(|g| g.mem_used_mb >= 200).count();
     HostSnapshot {
         alias: host.alias.clone(),
         online: true,
         ephemeral: host.ephemeral,
         gpus,
-        my_used,
-        max_gpus: host.max_gpus,
-        disk_free_gb: None,
         error: None,
     }
 }
@@ -275,9 +244,6 @@ fn probe_single_host(host: HostProfile) -> (HostSnapshot, Vec<JobEntry>) {
                 online: false,
                 ephemeral: host.ephemeral,
                 gpus: Vec::new(),
-                my_used: 0,
-                max_gpus: host.max_gpus,
-                disk_free_gb: None,
                 error: Some(err),
             },
             Vec::new(),

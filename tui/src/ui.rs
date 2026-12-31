@@ -504,7 +504,7 @@ fn render_footer(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) {
     let text = if view.filter_mode {
         format!(" Filter: {}_  (Enter apply, Esc clear)", view.filter_query)
     } else {
-        " j/k:move  wheel/PgUpDn:log  Tab:focus  f:follow  m:theme  /:filter  t:tmux  r:refresh  q:quit"
+        " j/k:move  wheel/PgUpDn:log  Tab:focus  f:follow  m:theme  /:filter  r:refresh  q:quit"
             .to_string()
     };
     frame.render_widget(
