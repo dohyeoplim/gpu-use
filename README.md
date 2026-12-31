@@ -120,9 +120,9 @@ Each pod runs autonomously with an internal `timeout <max_min>m`, archives logs 
 Designed for both wide terminals and narrow side-by-side `tmux` panes alongside an AI agent:
 
 - Responsive layout (vertical stack under 110 cols, 2-column split at 110+ cols)
-- Dual utilization + VRAM gauges and color-coded GPU temperatures (`e` expands/collapses multi-GPU hosts)
+- Aligned utilization + VRAM gauges, color-coded temperatures, per-machine hourly rates (`$2.69/h`), and provider balances in `Machines` (`e` expands/collapses multi-GPU hosts)
 - Job progress badges (`1/5`, `64%`) on `Jobs` rows and pinned live `tqdm`/step progress in the log header
-- Light/dark theme toggle (`m`, persisted), mouse wheel log scrolling from any focus, job-completion bell alerts, and Korean 2-bulsik shortcut mapping (`ㅓ/ㅏ`, `ㄷ`, `ㄹ`, `ㅡ`, `ㄱ`, `ㅎ`, `ㅂ`)
+- Light/dark theme toggle (`m`, persisted), mouse wheel log scrolling from any focus, centered help overlay (`?`), job-completion bell alerts, and Korean 2-bulsik shortcut mapping (`ㅓ/ㅏ`, `ㄷ`, `ㄹ`, `ㅡ`, `ㄱ`, `ㅎ`, `ㅂ`)
 
 ## Commands
 
