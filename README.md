@@ -15,10 +15,11 @@ Links all commands into `~/.local/bin`.
 
 - **Local**: `bash`, `ssh`, `rsync`, Python 3.11+ (optional: `rclone`, `runpodctl`, `cargo`, `fzf`)
 - **Remote**: `nvidia-smi`, `tmux`, `python3`
+- **NAS** (optional): SFTP-accessible host (configured via `gpu-nas setup`)
 
 ## Configuration
 
-Create a gitignored `hosts.local.toml` (`chmod 600`):
+Generate a private `hosts.local.toml` (`chmod 600`, gitignored) from the default template and fill in your SSH hosts and NAS settings:
 
 ```bash
 gpu-host init-local
