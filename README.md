@@ -1,42 +1,25 @@
 # gpu-use
 
-CLI wrappers and a lightweight Rust TUI for running and monitoring ML jobs across persistent Linux GPU servers, ephemeral Runpod cloud GPUs, and an SFTP NAS.
-
-Sync local code with `rsync`, run single commands or resumable queues inside GPU-pinned `tmux` sessions, archive verified outputs to NAS, and monitor all hosts live with `gpu-tui`.
-
-## How it works
-
-Hosts are configured in `hosts.toml`, with private settings in gitignored `hosts.local.toml`. Each entry defines the host's GPU cap, VRAM, Python environment (`conda`, `uv`, or `venv`), cache directory, and optional Docker container or ephemeral Runpod flag.
-
-- **Persistent servers**: `gpu-setup` sets `CUDA_VISIBLE_DEVICES=""` in default login shells so an accidental `python train.py` cannot touch GPU 0. `gpu-guard.py` checks both `nvidia-smi` processes and active `tmux` sessions to avoid occupied GPUs and enforce `max_gpus`.
-- **Ephemeral Runpod pods**: `gpu-runpod` manages one or more concurrent cloud pods (`--name <slot>`), validates US/CA stock and HuggingFace download speed, and runs pod-autonomous cleanup (verifying NAS backup via `rclone check` and self-deleting on success, or self-stopping on failure/timeout even if your Mac sleeps).
-- **Unified launcher**: `gpu-run` works across both persistent hosts and ephemeral Runpod slots, and supports `--queue <file>` for resumable multi-step sequential runs.
-
-## Requirements
-
-- Local: macOS or Linux, `bash`, `ssh`, `rsync`, Python 3.11+ (`rclone` for NAS, `runpodctl` for Runpod, `cargo` optional for building `gpu-tui`, `fzf` optional for `gpu-logs -i`)
-- Remote: Linux with `nvidia-smi`, `tmux`, `python3`, and SSH access
+CLI wrappers and a lightweight Rust TUI for running and monitoring ML jobs across Linux GPU servers, cloud GPUs, and an SFTP NAS.
 
 ## Install
 
 ```bash
 git clone <repo-url> gpu-use
 cd gpu-use
-(cd tui && cargo build --release)   # optional: builds gpu-tui (~850 KB)
+(cd tui && cargo build --release)
 ./scripts/install-local-links.sh
 ```
 
-This symlinks all `gpu-*` commands (and `gpu-tui` if built) into `~/.local/bin`. Add `~/.local/bin` to your `PATH` if needed.
+Links all commands into `~/.local/bin`. Requires `bash`, `ssh`, `rsync`, and Python 3.11+ locally (`rclone`, `runpodctl`, `cargo`, `fzf` optional), plus `nvidia-smi`, `tmux`, and `python3` on remote hosts.
 
 ## Configuration
 
-Create a local config file (`chmod 600`, gitignored):
+Create a gitignored `hosts.local.toml` (`chmod 600`):
 
 ```bash
 gpu-host init-local
 ```
-
-Example `hosts.local.toml`:
 
 ```toml
 [defaults]
@@ -65,7 +48,7 @@ remote_root = "Development"
 cache_root = "~/cache"
 ```
 
-Optional project-local `.gpu-use.env` in any project root avoids repeating flags:
+Optional `.gpu-use.env` in a project root sets per-project defaults:
 
 ```bash
 GPU_NAS_ROOT="Research/OtherLab"
@@ -75,20 +58,13 @@ GPU_RUNPOD_EXTRA_PKGS="pyarrow"
 
 ## Usage
 
-Set up a persistent remote host once:
-
 ```bash
 gpu-setup --host server1
-```
-
-Check GPU status across all enabled hosts or open the live Rust TUI monitor:
-
-```bash
 gpu-status --all
-gpu-tui              # live multi-host GPU gauges, jobs, and streaming logs
+gpu-tui
 ```
 
-Run a job on a persistent server, auto-selected host, or Runpod pod using `gpu-run`:
+Run a single command or a sequential queue file on any host:
 
 ```bash
 gpu-run --sync . -n 1 -s eval-v1 -- python eval.py
@@ -96,70 +72,43 @@ gpu-run --host auto --min-vram 24 --sync . -n 1 -s eval-v2 -- python eval.py
 gpu-run --host runpod -s suite --max-min 180 --nas-backup exp1 --queue jobs.txt
 ```
 
-### Cloud / Cluster GPU Workflow (`gpu-cloud`)
+### Cloud GPUs (`gpu-cloud`)
 
-`gpu-cloud` dispatches to pluggable providers under `scripts/providers/` (`runpod` default, `k8s` included; `gpu-runpod` remains a backward-compatible alias):
+Providers live under `scripts/providers/` (`runpod`, `k8s`):
 
 ```bash
-gpu-cloud --provider runpod stock
-gpu-cloud --name qwen3 up --gpu "NVIDIA RTX PRO 6000 Blackwell Server Edition" --yes
-gpu-cloud --name a100  up --gpu "NVIDIA A100-SXM4-80GB" --yes
+gpu-cloud stock
+gpu-cloud --name job1 up --gpu "NVIDIA RTX PRO 6000 Blackwell Server Edition" --yes
+gpu-cloud --name job2 up --gpu "NVIDIA A100-SXM4-80GB" --yes
 
-gpu-run --host runpod-qwen3 -s qwen3 --max-min 180 --nas-backup exp/qwen3 -- python train.py
-gpu-run --host runpod-a100  -s a100  --max-min 180 --nas-backup exp/a100  -- python train.py
+gpu-run --host runpod-job1 -s job1 --max-min 180 --nas-backup exp/job1 -- python train.py
+gpu-run --host runpod-job2 -s job2 --max-min 180 --nas-backup exp/job2 -- python train.py
 
 gpu-cloud status
 gpu-cloud down --all
-gpu-cloud --provider k8s stock
 ```
 
-Each pod runs autonomously with an internal `timeout <max_min>m`, archives logs to NAS, verifies `--nas-backup` with `rclone check --size-only`, and self-deletes on verified success (or self-stops on failure/OOM/timeout so GPU billing drops to `$0/hr`).
+Each cloud job runs with an internal timeout, verifies `--nas-backup` via `rclone check`, and deletes the instance on success or stops it on failure.
 
-### Rust TUI (`gpu-tui`)
+### TUI (`gpu-tui`)
 
-Designed for both wide terminals and narrow side-by-side `tmux` panes alongside an AI agent:
-
-- Responsive layout (vertical stack under 110 cols, 2-column split at 110+ cols)
-- Aligned utilization + VRAM gauges, color-coded temperatures, per-machine hourly rates (`$2.69/h`), and provider balances in `Machines` (`e` expands/collapses multi-GPU hosts)
-- Job progress badges (`1/5`, `64%`) on `Jobs` rows and pinned live `tqdm`/step progress in the log header
-- Light/dark theme toggle (`m`, persisted), mouse wheel log scrolling from any focus, centered help overlay (`?`), job-completion bell alerts, and Korean 2-bulsik shortcut mapping (`ㅓ/ㅏ`, `ㄷ`, `ㄹ`, `ㅡ`, `ㄱ`, `ㅎ`, `ㅂ`)
+Real-time multi-host GPU gauges, temperatures, cloud rates/balances, job list, and streaming logs. Adapts to narrow split panes and supports light/dark themes (`m`), mouse scrolling, log filtering (`/`), GPU expand (`e`), and key help (`?`).
 
 ## Commands
 
 | Command | Purpose |
 | --- | --- |
-| `gpu-tui` | Lightweight Rust TUI for live multi-host GPUs, Runpod billing, jobs, and streaming logs |
-| `gpu-run` | Unified launcher for persistent hosts and Runpod pods (`--host auto`, `--queue`, `--push-on-done`, `--nas-backup`) |
-| `gpu-cloud` | Vendor-agnostic ephemeral cloud/cluster GPU manager (`--provider runpod\|k8s`, multi-pod `--name <slot>`) |
-| `gpu-runpod` | Backward-compatible alias for `gpu-cloud --provider runpod` |
-| `gpu-status` | Show GPU memory, utilization, owners, tmux claims, and disk space (`--all` checks all hosts) |
-| `gpu-logs` | View, grep, follow, or attach to job logs (`-a`, `-f`, `-g`, `-i`, `-t`, `--all-hosts`) |
-| `gpu-sync` | Push/pull code with `rsync` while protecting `data/`, `outputs/`, `checkpoints/`, `.venv/`, and weights |
-| `gpu-nas` | Sync datasets and outputs with an SFTP NAS via `rclone` and inspect `runs.jsonl` |
-| `gpu-host` | Manage host profiles (`list`, `show`, `set`, `init-local`, `nas`) |
-| `gpu-setup` | Set up persistent remote directories, GPU guard, caches, `uv`, `rclone`, and optional Miniforge |
-| `gpu-shell` | Open an interactive `tmux` shell bound to free GPUs |
-| `gpu-tunnel` | Forward a remote port (TensorBoard, Jupyter, vLLM) to `127.0.0.1` |
-
-## NAS Sync and Run Log
-
-`gpu-nas` uses `rclone` over SFTP so it works on shared servers and containers without root mounts:
-
-```bash
-gpu-nas setup --host local --password
-gpu-nas setup --host server1
-gpu-nas ls
-gpu-nas push outputs/exp1 runs/my-project/exp1 --host server1
-gpu-nas pull datasets/bench.tar.zst data/ --host desktop
-gpu-nas runs -n 20
-```
-
-## Defaults
-
-- Dependencies run inside each host's configured `conda`, `uv` (`.venv`), or `venv` environment instead of system Python.
-- `HF_HOME`, `TORCH_HOME`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `TRITON_CACHE_DIR`, `WANDB_CACHE_DIR`, and `TMPDIR` are placed under `cache_root` (or `/tmp` local NVMe on Runpod).
-- `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, and `NUMEXPR_NUM_THREADS` are capped by `cpu_threads`, and `TOKENIZERS_PARALLELISM` is set to `false`.
-- `gpu-sync` excludes and protects `.git/`, `.venv/`, `data/`, `datasets/`, `outputs/`, `checkpoints/`, `runs/`, `wandb/`, `logs/`, and weight/archive files.
+| `gpu-tui` | Live multi-host GPU and log monitor |
+| `gpu-run` | Run jobs or `--queue` files on servers and cloud instances |
+| `gpu-cloud` | Manage ephemeral cloud GPUs (`stock`, `up`, `status`, `pull`, `finish`, `down`) |
+| `gpu-status` | Check GPU memory, utilization, claims, and disk space |
+| `gpu-logs` | View, grep, follow, or attach to job logs |
+| `gpu-sync` | Sync code via `rsync` while protecting datasets and outputs |
+| `gpu-nas` | Transfer datasets/outputs with SFTP NAS via `rclone` |
+| `gpu-host` | Manage host profiles in `hosts.local.toml` |
+| `gpu-setup` | Bootstrap remote directories, GPU guard, caches, and tools |
+| `gpu-shell` | Open a GPU-pinned interactive `tmux` shell |
+| `gpu-tunnel` | Forward a remote port to `127.0.0.1` |
 
 ## License
 
