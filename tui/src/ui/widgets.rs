@@ -262,9 +262,13 @@ pub fn render_jobs(
     } else {
         p.border
     };
+    let jobs_title = match view.active_project {
+        Some(proj) => format!(" Jobs [{proj}] ({}) ", view.jobs.len()),
+        None => format!(" Jobs ({}) ", view.jobs.len()),
+    };
     let block = Block::default()
         .title(Span::styled(
-            format!(" Jobs ({}) ", view.jobs.len()),
+            jobs_title,
             Style::default().fg(p.text).add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)

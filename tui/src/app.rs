@@ -19,7 +19,10 @@ pub struct AppState {
     pub hosts_cfg: Vec<HostProfile>,
     pub snaps: Vec<HostSnapshot>,
     pub balances: Vec<(String, f64)>,
+    pub all_jobs: Vec<JobEntry>,
     pub jobs: Vec<JobEntry>,
+    pub project_name: Option<String>,
+    pub project_only: bool,
     pub selected_job: usize,
     pub jobs_state: ListState,
     pub log_lines: Vec<String>,
@@ -40,11 +43,15 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(hosts_cfg: Vec<HostProfile>) -> Self {
+        let (project_name, project_only) = load_initial_project_filter();
         Self {
             hosts_cfg,
             snaps: Vec::new(),
             balances: Vec::new(),
+            all_jobs: Vec::new(),
             jobs: Vec::new(),
+            project_name,
+            project_only,
             selected_job: 0,
             jobs_state: ListState::default(),
             log_lines: vec!["Fetching live status and logs...".to_string()],
@@ -65,10 +72,16 @@ impl AppState {
     }
 
     pub fn view(&self) -> AppView<'_> {
+        let active_project = if self.project_only {
+            self.project_name.as_deref()
+        } else {
+            None
+        };
         AppView {
             hosts: &self.snaps,
             balances: &self.balances,
             jobs: &self.jobs,
+            active_project,
             selected_job: self.selected_job,
             log_lines: &self.log_lines,
             log_scroll: self.log_scroll,
@@ -101,21 +114,49 @@ impl AppState {
         new_jobs: Vec<JobEntry>,
         ts: String,
     ) -> bool {
-        let prev_key = self
-            .jobs
-            .get(self.selected_job)
-            .map(|j| (j.host_alias.clone(), j.fname.clone()));
         self.hosts_cfg = hosts_cfg;
         self.snaps = snaps;
         self.balances = balances;
         self.detect_transitions(&new_jobs);
-        self.jobs = new_jobs;
+        self.all_jobs = new_jobs;
         self.last_refresh = ts;
+        self.rebuild_visible_jobs()
+    }
+
+    fn rebuild_visible_jobs(&mut self) -> bool {
+        let prev_key = self
+            .jobs
+            .get(self.selected_job)
+            .map(|j| (j.host_alias.clone(), j.fname.clone()));
+
+        if self.project_only {
+            if let Some(proj) = self.project_name.as_deref() {
+                self.jobs = self
+                    .all_jobs
+                    .iter()
+                    .filter(|j| j.project == proj)
+                    .cloned()
+                    .collect();
+            } else {
+                self.jobs = self.all_jobs.clone();
+            }
+        } else {
+            self.jobs = self.all_jobs.clone();
+        }
 
         if self.jobs.is_empty() {
             self.selected_job = 0;
             self.jobs_state.select(None);
-            self.log_lines = vec!["No jobs found.".to_string()];
+            let msg = if self.project_only {
+                if let Some(proj) = self.project_name.as_deref() {
+                    format!("No jobs for project '{proj}' (press p for all).")
+                } else {
+                    "No jobs found.".to_string()
+                }
+            } else {
+                "No jobs found.".to_string()
+            };
+            self.log_lines = vec![msg];
             return false;
         }
 
@@ -309,6 +350,16 @@ impl AppState {
                 };
             }
             KeyCode::Char('e') => self.expand_multi_gpu = !self.expand_multi_gpu,
+            KeyCode::Char('p') => {
+                if self.project_name.is_some() {
+                    self.project_only = !self.project_only;
+                    if self.rebuild_visible_jobs() {
+                        self.follow = true;
+                        self.request_selected_log(tx_log);
+                        return (false, false, true);
+                    }
+                }
+            }
             KeyCode::Char('m') => {
                 self.theme = self.theme.toggle();
                 save_theme(self.theme);
@@ -366,6 +417,7 @@ fn map_korean_key(code: KeyCode, mods: KeyModifiers) -> KeyCode {
     match code {
         KeyCode::Char('ㅂ' | 'ㅃ') => KeyCode::Char('q'),
         KeyCode::Char('ㄷ' | 'ㄸ') => KeyCode::Char('e'),
+        KeyCode::Char('ㅔ' | 'ㅖ') => KeyCode::Char('p'),
         KeyCode::Char('ㅡ') => KeyCode::Char('m'),
         KeyCode::Char('ㄹ') => KeyCode::Char('f'),
         KeyCode::Char('ㄱ' | 'ㄲ') => KeyCode::Char('r'),
@@ -380,6 +432,36 @@ fn map_korean_key(code: KeyCode, mods: KeyModifiers) -> KeyCode {
         }
         other => other,
     }
+}
+
+fn load_initial_project_filter() -> (Option<String>, bool) {
+    let mut explicit_proj: Option<String> = None;
+    let mut all_projects = false;
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--all-projects" || arg == "-A" {
+            all_projects = true;
+        } else if arg == "--project" || arg == "-p" {
+            if let Some(val) = args.next() {
+                if !val.trim().is_empty() {
+                    explicit_proj = Some(val);
+                    all_projects = false;
+                }
+            }
+        }
+    }
+    let detected = explicit_proj
+        .or_else(|| env::var("GPU_PROJECT").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| {
+            let cwd = env::current_dir().ok()?;
+            let home = env::var("HOME").ok().map(PathBuf::from);
+            if home.as_deref() == Some(cwd.as_path()) || cwd.parent().is_none() {
+                return None;
+            }
+            cwd.file_name().map(|s| s.to_string_lossy().into_owned())
+        });
+    let enabled = detected.is_some() && !all_projects;
+    (detected, enabled)
 }
 
 fn theme_cache_path() -> Option<PathBuf> {

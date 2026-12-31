@@ -28,6 +28,11 @@ SHOW_ALL=0
 RAW=0
 LINES=""
 GREP_PAT=""
+ALL_PROJECTS=0
+PROJECT_FILTER="${GPU_PROJECT:-}"
+if [[ -z "$PROJECT_FILTER" && "$PWD" != "$HOME" && "$PWD" != "/" ]]; then
+  PROJECT_FILTER="$(basename "$PWD")"
+fi
 
 usage() {
   cat <<'EOF'
@@ -61,6 +66,8 @@ Options:
   -i, --pick                Interactive picker with live preview
   -t, --attach              Attach to the target's tmux session
   --all                     Show all logs in ~/logs (not just 15)
+  -p, --project <name>      Filter logs to a specific project (default: current dir)
+  -A, --all-projects        Show logs across all projects
   --raw                     Disable tqdm carriage-return cleanup
   -h, --help                Show this help
 EOF
@@ -77,6 +84,8 @@ while [[ $# -gt 0 ]]; do
     -i|--pick) INTERACTIVE=1; shift ;;
     -t|--attach) ATTACH=1; shift ;;
     --all) SHOW_ALL=1; shift ;;
+    -p|--project) PROJECT_FILTER="$2"; ALL_PROJECTS=0; shift 2 ;;
+    -A|--all-projects) ALL_PROJECTS=1; PROJECT_FILTER=""; shift ;;
     --raw) RAW=1; shift ;;
     -h|--help) usage; exit 0 ;;
     ui|pick|tui)
@@ -118,9 +127,15 @@ PYEOF
 
 if [[ "$ALL_HOSTS" -eq 1 && "$INTERACTIVE" -eq 0 ]]; then
   ALIASES="$(list_enabled_hosts)"
+  EXTRA_PROJ=()
+  if [[ "$ALL_PROJECTS" -eq 1 ]]; then
+    EXTRA_PROJ+=(--all-projects)
+  elif [[ -n "$PROJECT_FILTER" ]]; then
+    EXTRA_PROJ+=(--project "$PROJECT_FILTER")
+  fi
   for a in $ALIASES; do
     echo "==================== HOST: $a ===================="
-    "$SELF_PATH" --host "$a" -a || echo "[$a] unreachable or no active jobs."
+    "$SELF_PATH" --host "$a" "${EXTRA_PROJ[@]}" -a || echo "[$a] unreachable or no active jobs."
   done
   exit 0
 fi
@@ -131,6 +146,10 @@ run_interactive_ui() {
   local all_flag=""
   if [[ "$SHOW_ALL" -eq 1 ]]; then
     all_flag="--all"
+  fi
+  local proj_flag=""
+  if [[ "$ALL_PROJECTS" -eq 0 && -n "$PROJECT_FILTER" ]]; then
+    proj_flag="--project $(printf '%q' "$PROJECT_FILTER")"
   fi
 
   local ui_hosts=()
@@ -150,7 +169,7 @@ run_interactive_ui() {
       for h_alias in "${ui_hosts[@]}"; do
         gpu_load_host "$h_alias"
         echo "=== [$h_alias] ==="
-        gpu_ssh "$GPU_HOST" "python3 \$HOME/bin/gpu-logs.py --color $all_flag" || true
+        gpu_ssh "$GPU_HOST" "python3 \$HOME/bin/gpu-logs.py --color $all_flag $proj_flag" || true
       done
       printf '\nEnter log # or keyword (append -f to follow, -t for tmux, empty to quit): '
       read -r reply || break
@@ -202,7 +221,7 @@ run_interactive_ui() {
     local host_rows=""
     for h_alias in "${CONNECTED_HOSTS[@]}"; do
       gpu_load_host "$h_alias"
-      host_rows="$(gpu_ssh -S "${UI_SOCK_PREFIX}-${h_alias}.sock" "$GPU_HOST" "python3 \$HOME/bin/gpu-logs.py --picker --color $all_flag" 2>/dev/null || true)"
+      host_rows="$(gpu_ssh -S "${UI_SOCK_PREFIX}-${h_alias}.sock" "$GPU_HOST" "python3 \$HOME/bin/gpu-logs.py --picker --color $all_flag $proj_flag" 2>/dev/null || true)"
       if [[ -n "$host_rows" ]]; then
         while IFS= read -r row; do
           [[ -z "$row" ]] && continue
@@ -311,6 +330,9 @@ if [[ -n "$GREP_PAT" ]]; then
 fi
 if [[ "$SHOW_ALL" -eq 1 ]]; then
   PY_ARGS+=(--all)
+fi
+if [[ "$ALL_PROJECTS" -eq 0 && -n "$PROJECT_FILTER" ]]; then
+  PY_ARGS+=(--project "$PROJECT_FILTER")
 fi
 if [[ "$RAW" -eq 1 ]]; then
   PY_ARGS+=(--raw)

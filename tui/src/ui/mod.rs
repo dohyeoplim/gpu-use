@@ -22,6 +22,7 @@ pub struct AppView<'a> {
     pub hosts: &'a [HostSnapshot],
     pub balances: &'a [(String, f64)],
     pub jobs: &'a [JobEntry],
+    pub active_project: Option<&'a str>,
     pub selected_job: usize,
     pub log_lines: &'a [String],
     pub log_scroll: u16,
@@ -167,7 +168,7 @@ fn render_filter_bar(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette)
 
 fn render_help_popup(frame: &mut Frame, area: Rect, p: &Palette) {
     let w = 44u16.min(area.width.saturating_sub(4));
-    let h = 14u16.min(area.height.saturating_sub(2));
+    let h = 15u16.min(area.height.saturating_sub(2));
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
     let popup = Rect::new(x, y, w, h);
@@ -176,6 +177,7 @@ fn render_help_popup(frame: &mut Frame, area: Rect, p: &Palette) {
         ("j / k, ↑ / ↓", "Move selection / scroll"),
         ("Mouse wheel", "Scroll live log"),
         ("Tab", "Switch Jobs / Log focus"),
+        ("p", "Toggle project / all jobs"),
         ("e", "Expand / collapse GPUs"),
         ("f", "Toggle log auto-follow"),
         ("g / G", "Log top / bottom"),

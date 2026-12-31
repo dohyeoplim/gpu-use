@@ -15,6 +15,7 @@ SEP_RE = re.compile(r"^={20,}$")
 EXIT_RE = re.compile(r"\[gpu-run\] Finished: .*? \| Exit code: (-?\d+)")
 SESS_RE = re.compile(r"^\[gpu-run\] Session\s*:\s*(.+)$", re.MULTILINE)
 GPU_RE = re.compile(r"^\[gpu-run\] GPUs\s*:\s*(.+)$", re.MULTILINE)
+WORKDIR_RE = re.compile(r"^\[gpu-run\] Workdir\s*:\s*(.+)$", re.MULTILINE)
 FNAME_TS_RE = re.compile(r"^(.+)_(\d{8}-\d{6})\.log$")
 TQDM_BAR_RE = re.compile(
     r"^(?P<bar>(?:(?P<label>[^|\r\n]*?):\s*)?\s*\d{1,3}%\|[^|\r\n]*\|\s*\d+(?:\.\d+)?[kMGT]?/\d+(?:\.\d+)?[kMGT]?\s*\[[^\]\r\n]*\])(?P<rest>.*)$"
@@ -136,6 +137,14 @@ def parse_log_meta(path: str, live_sessions: dict, claimed_live: set):
     if gpu == "none":
         gpu = "cpu"
 
+    m_wd = WORKDIR_RE.search(head_text)
+    workdir = m_wd.group(1).strip().rstrip("/") if m_wd else ""
+    home_dir = os.path.expanduser("~").rstrip("/")
+    if not workdir or workdir in ("/", "~", home_dir, "/root"):
+        project = ""
+    else:
+        project = os.path.basename(workdir)
+
     exit_code = None
     m_exit = None
     for m_exit in EXIT_RE.finditer(tail_text):
@@ -172,6 +181,7 @@ def parse_log_meta(path: str, live_sessions: dict, claimed_live: set):
         "path": path,
         "fname": fname,
         "session": session,
+        "project": project,
         "gpu": gpu,
         "state": state,
         "running": is_running,
@@ -189,6 +199,8 @@ def collect_logs(log_dir: str):
 
     files = []
     for name in os.listdir(log_dir):
+        if not name.endswith(".log"):
+            continue
         full = os.path.join(log_dir, name)
         if os.path.isfile(full):
             try:
@@ -222,8 +234,15 @@ def format_state(state: str, use_color: bool) -> str:
     return colorize(padded, "33", use_color)
 
 
-def print_list(entries, live, limit: int, use_color: bool, compact_tsv: bool = False, picker: bool = False):
+def print_list(entries, live, limit: int, use_color: bool, compact_tsv: bool = False, picker: bool = False, tui_picker: bool = False):
     shown = entries[:limit] if limit > 0 else entries
+    if tui_picker:
+        for idx, e in enumerate(shown, 1):
+            ts = datetime.datetime.fromtimestamp(e["mtime"]).strftime("%m-%d %H:%M")
+            st_s = format_state(e["state"], use_color)
+            display = f"{idx:>2}  {st_s} {e['gpu']:<4} {ts:<11} {human_size(e['size']):>6}  {e['session']}"
+            print(f"{e['fname']}\t{e['session']}\t{e.get('project', '')}\t{display}")
+        return
     if picker:
         for idx, e in enumerate(shown, 1):
             ts = datetime.datetime.fromtimestamp(e["mtime"]).strftime("%m-%d %H:%M")
@@ -483,6 +502,8 @@ def main():
     parser.add_argument("--raw", action="store_true")
     parser.add_argument("--tsv", action="store_true", help="Machine-readable list for picker")
     parser.add_argument("--picker", action="store_true", help="fzf-ready tab-delimited colored list")
+    parser.add_argument("--tui-picker", action="store_true", help="tab-delimited list with project column")
+    parser.add_argument("--project", default=None, help="Filter logs by project directory name")
     parser.add_argument("--resolve-session", action="store_true", help="Print tmux session name for target")
     parser.add_argument("--color", action="store_true", help="Force ANSI colors")
     args = parser.parse_args()
@@ -490,6 +511,8 @@ def main():
     use_color = args.color or sys.stdout.isatty()
     log_dir = os.path.expanduser("~/logs")
     entries, live = collect_logs(log_dir)
+    if args.project:
+        entries = [e for e in entries if e.get("project") == args.project]
 
     if args.resolve_session:
         if not args.target:
@@ -501,6 +524,10 @@ def main():
             sys.stderr.write(f"[gpu-logs] No log matching '{args.target}'\n")
             sys.exit(1)
         print(e["session"])
+        return
+
+    if args.tui_picker:
+        print_list(entries, live, limit=0 if args.show_all else 40, use_color=use_color, tui_picker=True)
         return
 
     if args.picker:

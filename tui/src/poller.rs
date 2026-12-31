@@ -42,6 +42,7 @@ pub struct JobEntry {
     pub host_alias: String,
     pub fname: String,
     pub session: String,
+    pub project: String,
     pub state: JobState,
     pub progress: Option<String>,
     pub sort_key: String,
@@ -116,7 +117,7 @@ fn probe_single_host(host: HostProfile) -> (HostSnapshot, Vec<JobEntry>) {
          nvidia-smi --query-gpu=index,temperature.gpu --format=csv,noheader,nounits 2>/dev/null || true; \
          printf '\\n__GPU_TUI_JOBS__\\n'; \
          if [ -f \"$HOME/bin/gpu-logs.py\" ]; then \
-            python3 \"$HOME/bin/gpu-logs.py\" --picker 2>/dev/null || true; \
+            python3 \"$HOME/bin/gpu-logs.py\" --tui-picker 2>/dev/null || python3 \"$HOME/bin/gpu-logs.py\" --picker 2>/dev/null || true; \
          fi",
         host.max_gpus
     );
@@ -142,10 +143,22 @@ fn probe_single_host(host: HostProfile) -> (HostSnapshot, Vec<JobEntry>) {
             }
             let mut jobs = Vec::new();
             for row in jobs_part.lines().map(str::trim).filter(|r| !r.is_empty()) {
-                let mut cols = row.splitn(3, '\t');
-                let fname = cols.next().unwrap_or("").trim().to_string();
-                let session = cols.next().unwrap_or("").trim().to_string();
-                let summary_raw = cols.next().unwrap_or("").trim();
+                let parts: Vec<&str> = row.splitn(4, '\t').collect();
+                let (fname, session, project, summary_raw) = if parts.len() == 4 {
+                    (
+                        parts[0].trim().to_string(),
+                        parts[1].trim().to_string(),
+                        parts[2].trim().to_string(),
+                        parts[3].trim(),
+                    )
+                } else {
+                    (
+                        parts.first().copied().unwrap_or("").trim().to_string(),
+                        parts.get(1).copied().unwrap_or("").trim().to_string(),
+                        String::new(),
+                        parts.get(2).copied().unwrap_or("").trim(),
+                    )
+                };
                 if fname.is_empty() {
                     continue;
                 }
@@ -159,6 +172,7 @@ fn probe_single_host(host: HostProfile) -> (HostSnapshot, Vec<JobEntry>) {
                     sort_key: extract_timestamp_key(&fname),
                     fname,
                     session,
+                    project,
                     state,
                     progress,
                 });
