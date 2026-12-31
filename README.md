@@ -11,7 +11,10 @@ cd gpu-use
 ./scripts/install-local-links.sh
 ```
 
-Links all commands into `~/.local/bin`. Requires `bash`, `ssh`, `rsync`, and Python 3.11+ locally (`rclone`, `runpodctl`, `cargo`, `fzf` optional), plus `nvidia-smi`, `tmux`, and `python3` on remote hosts.
+Links all commands into `~/.local/bin`.
+
+- **Local**: `bash`, `ssh`, `rsync`, Python 3.11+ (optional: `rclone`, `runpodctl`, `cargo`, `fzf`)
+- **Remote**: `nvidia-smi`, `tmux`, `python3`
 
 ## Configuration
 
