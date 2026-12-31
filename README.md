@@ -96,6 +96,8 @@ Each cloud job runs with an internal timeout, verifies `--nas-backup` via `rclon
 
 ### TUI (`gpu-tui`)
 
+![tui](https://github.com/user-attachments/assets/940eb73c-69b1-4fc5-9ea6-d0878e5ad13f)
+
 Real-time multi-host GPU gauges, temperatures, cloud rates/balances, job list, and streaming logs. Adapts to narrow split panes and supports light/dark themes (`m`), mouse scrolling, log filtering (`/`), GPU expand (`e`), and key help (`?`).
 
 ## Commands
