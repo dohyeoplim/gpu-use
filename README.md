@@ -1,6 +1,6 @@
 # gpu-use
 
-CLI wrappers and a lightweight TUI for running and monitoring ML jobs across Linux GPU servers, cloud GPUs, and an SFTP NAS.
+CLI wrappers and a lightweight TUI for running and monitoring ML jobs across Linux GPU servers, cloud GPUs, and a NAS.
 
 ## Install
 
@@ -104,7 +104,7 @@ Real-time multi-host GPU gauges, temperatures, cloud rates/balances, job list, a
 | `gpu-status` | Check GPU memory, utilization, claims, and disk space |
 | `gpu-logs` | View, grep, follow, or attach to job logs |
 | `gpu-sync` | Sync code via `rsync` while protecting datasets and outputs |
-| `gpu-nas` | Transfer datasets/outputs with SFTP NAS via `rclone` |
+| `gpu-nas` | Transfer datasets/outputs with a NAS via `rclone` |
 | `gpu-host` | Manage host profiles in `hosts.local.toml` |
 | `gpu-setup` | Bootstrap remote directories, GPU guard, caches, and tools |
 | `gpu-shell` | Open a GPU-pinned interactive `tmux` shell |
