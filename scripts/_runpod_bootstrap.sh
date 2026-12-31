@@ -24,6 +24,7 @@ ssh-keygen -R "[${HOST}]:${PORT}" -f "$KNOWN_HOSTS_FILE" >/dev/null 2>&1 || true
 
 echo "[1/4] Checking GPU and HuggingFace CDN download speed (floor=${MIN_MBPS} MB/s)..."
 SPEED_OUT="$(ssh "${SSH_OPTS[@]}" "root@${HOST}" "bash -lc '
+  export PATH=\"/opt/conda/bin:/venv/main/bin:\$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:\$PATH\"
   nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
   python3 -c \"import torch; print(torch.__version__, torch.cuda.is_available())\" 2>/dev/null || true
   stats=\$(curl -4 -fsSL --max-time 15 -r 0-41943039 -w \"%{size_download} %{speed_download}\" -o /dev/null https://huggingface.co/datasets/MLL-Lab/MindCube/resolve/main/data.zip || echo \"0 0\")
@@ -131,7 +132,14 @@ for pkg in (\\\"torch\\\", \\\"torchvision\\\", \\\"torchaudio\\\"):
         pass
 open(\\\"/tmp/constraints.txt\\\", \\\"w\\\").write(\\\"\\\\n\\\".join(lines) + \\\"\\\\n\\\")
 \"
-  UV_CACHE_DIR=/tmp/uv uv pip install -q --system --break-system-packages -c /tmp/constraints.txt hf_transfer ${EXTRA_PKGS}
+  PY_BIN=\"\$(command -v python3)\"
+  UV_CACHE_DIR=/tmp/uv uv pip install -q --python \"\$PY_BIN\" --break-system-packages -c /tmp/constraints.txt hf_transfer
+  if [[ -n $(printf '%q' "$EXTRA_PKGS") ]]; then
+    printf \"%s\\n\" $(printf '%q' "$EXTRA_PKGS") | tr \" \" \"\\n\" | grep -v \"^\$\" > /tmp/extra_pkgs.txt || true
+    if [[ -s /tmp/extra_pkgs.txt ]]; then
+      UV_CACHE_DIR=/tmp/uv uv pip install -q --python \"\$PY_BIN\" --break-system-packages -c /tmp/constraints.txt -r /tmp/extra_pkgs.txt
+    fi
+  fi
   if [[ -f pyproject.toml ]]; then
     # Install non-torch project dependencies declared in pyproject.toml.
     python3 - <<\"PY\"
@@ -142,12 +150,12 @@ deps = [d for d in data.get(\"project\", {}).get(\"dependencies\", []) if not d.
 Path(\"/tmp/proj_deps.txt\").write_text(\"\\n\".join(deps) + (\"\\n\" if deps else \"\"), encoding=\"utf-8\")
 PY
     if [[ -s /tmp/proj_deps.txt ]]; then
-      UV_CACHE_DIR=/tmp/uv uv pip install -q --system --break-system-packages -c /tmp/constraints.txt -r /tmp/proj_deps.txt
+      UV_CACHE_DIR=/tmp/uv uv pip install -q --python \"\$PY_BIN\" --break-system-packages -c /tmp/constraints.txt -r /tmp/proj_deps.txt
     fi
   elif [[ -f requirements.txt ]]; then
     grep -viE \"^(torch|torchvision|torchaudio)([=<>!~ ]|\$)\" requirements.txt > /tmp/proj_deps.txt || true
     if [[ -s /tmp/proj_deps.txt ]]; then
-      UV_CACHE_DIR=/tmp/uv uv pip install -q --system --break-system-packages -c /tmp/constraints.txt -r /tmp/proj_deps.txt
+      UV_CACHE_DIR=/tmp/uv uv pip install -q --python \"\$PY_BIN\" --break-system-packages -c /tmp/constraints.txt -r /tmp/proj_deps.txt
     fi
   fi
   cat > $(printf '%q' "$REMOTE_PROJ")/.runpod_env <<\"EOF\"
