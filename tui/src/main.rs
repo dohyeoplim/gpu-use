@@ -169,6 +169,7 @@ fn main() -> io::Result<()> {
     let mut focus = FocusPane::Jobs;
     let mut theme = load_initial_theme();
     let mut expand_multi_gpu = false;
+    let mut show_help = false;
     let mut prev_job_states: HashMap<(String, String), JobState> = HashMap::new();
     let mut alert_msg: Option<(String, bool)> = None;
     let mut filter_mode = false;
@@ -292,6 +293,7 @@ fn main() -> io::Result<()> {
                 focus,
                 theme,
                 expand_multi_gpu,
+                show_help,
                 alert_msg: alert_msg.clone(),
                 filter_mode,
                 filter_query: &filter_query,
@@ -367,6 +369,15 @@ fn main() -> io::Result<()> {
                             continue;
                         }
 
+                        if show_help {
+                            match key.code {
+                                KeyCode::Char('?') | KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
+                                    show_help = false;
+                                }
+                                _ => {}
+                            }
+                            continue;
+                        }
                         if key.modifiers.contains(KeyModifiers::CONTROL)
                             && key.code == KeyCode::Char('c')
                         {
@@ -390,6 +401,9 @@ fn main() -> io::Result<()> {
                             other => other,
                         };
                         match mapped_code {
+                            KeyCode::Char('?') => {
+                                show_help = !show_help;
+                            }
                             KeyCode::Char('q') => break,
                             KeyCode::Tab => {
                                 focus = match focus {

@@ -1,7 +1,7 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::poller::{HostSnapshot, JobEntry, JobState};
@@ -97,6 +97,7 @@ pub struct AppView<'a> {
     pub focus: FocusPane,
     pub theme: ThemeMode,
     pub expand_multi_gpu: bool,
+    pub show_help: bool,
     pub alert_msg: Option<(String, bool)>,
     pub filter_mode: bool,
     pub filter_query: &'a str,
@@ -142,21 +143,29 @@ fn util_color(pct: u8, p: &Palette) -> Color {
 pub fn render(frame: &mut Frame, view: &AppView) -> RenderMetrics {
     let p = palette(view.theme);
     let area = frame.area();
-    let root = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
+    let constraints = if view.filter_mode {
+        vec![
             Constraint::Length(1),
             Constraint::Min(8),
             Constraint::Length(1),
-        ])
+        ]
+    } else {
+        vec![Constraint::Length(1), Constraint::Min(8)]
+    };
+    let root = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
         .split(area);
 
     render_header(frame, root[0], view, &p);
-    render_footer(frame, root[2], view, &p);
+    if view.filter_mode {
+        render_filter_bar(frame, root[2], view, &p);
+    }
 
-    if area.width < 110 {
+    let metrics = if area.width < 110 {
         let max_gpu_h = if view.expand_multi_gpu { 12 } else { 7 };
-        let gpu_lines = count_machine_lines(view.hosts, view.expand_multi_gpu).clamp(2, max_gpu_h) as u16 + 2;
+        let gpu_lines =
+            count_machine_lines(view.hosts, view.expand_multi_gpu).clamp(2, max_gpu_h) as u16 + 2;
         let job_lines = (view.jobs.len().clamp(3, 6) as u16) + 2;
         let panes = Layout::default()
             .direction(Direction::Vertical)
@@ -180,7 +189,8 @@ pub fn render(frame: &mut Frame, view: &AppView) -> RenderMetrics {
             .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
             .split(root[1]);
         let max_gpu_h = if view.expand_multi_gpu { 16 } else { 10 };
-        let gpu_lines = count_machine_lines(view.hosts, view.expand_multi_gpu).clamp(3, max_gpu_h) as u16 + 2;
+        let gpu_lines =
+            count_machine_lines(view.hosts, view.expand_multi_gpu).clamp(3, max_gpu_h) as u16 + 2;
         let left = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(gpu_lines), Constraint::Min(6)])
@@ -193,7 +203,12 @@ pub fn render(frame: &mut Frame, view: &AppView) -> RenderMetrics {
             jobs_area: left[1],
             jobs_offset,
         }
+    };
+
+    if view.show_help {
+        render_help_popup(frame, area, &p);
     }
+    metrics
 }
 
 fn count_machine_lines(hosts: &[HostSnapshot], expand_multi: bool) -> usize {
@@ -230,7 +245,7 @@ fn render_header(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) {
             Style::default().fg(p.bar_fg),
         ),
         Span::styled(
-            format!("| {}", view.last_refresh),
+            format!("| {} | ?:help", view.last_refresh),
             Style::default().fg(p.muted),
         ),
     ];
@@ -544,15 +559,57 @@ fn render_logs(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) -> u1
     max_scroll
 }
 
-fn render_footer(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) {
-    let text = if view.filter_mode {
-        format!(" Filter: {}_  (Enter apply, Esc clear)", view.filter_query)
-    } else {
-        " j/k:move  wheel:log  Tab:focus  e:gpus  f:follow  m:theme  /:filter  r:refresh  q:quit"
-            .to_string()
-    };
+fn render_filter_bar(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) {
+    let text = format!(" Filter: {}_  (Enter apply, Esc clear)", view.filter_query);
     frame.render_widget(
         Paragraph::new(text).style(Style::default().fg(p.bar_fg).bg(p.bar_bg)),
         area,
     );
+}
+
+fn render_help_popup(frame: &mut Frame, area: Rect, p: &Palette) {
+    let w = 44u16.min(area.width.saturating_sub(4));
+    let h = 14u16.min(area.height.saturating_sub(2));
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    let popup = Rect::new(x, y, w, h);
+
+    let rows = vec![
+        ("j / k, ↑ / ↓", "Move selection / scroll"),
+        ("Mouse wheel", "Scroll live log"),
+        ("Tab", "Switch Jobs / Log focus"),
+        ("e", "Expand / collapse GPUs"),
+        ("f", "Toggle log auto-follow"),
+        ("g / G", "Log top / bottom"),
+        ("PgUp / PgDn", "Scroll log by page"),
+        ("/", "Filter log lines"),
+        ("m", "Toggle light / dark theme"),
+        ("r", "Force refresh & clear alert"),
+        ("? / Esc", "Toggle / close help"),
+        ("q / Ctrl-C", "Quit"),
+    ];
+    let lines: Vec<Line> = rows
+        .into_iter()
+        .map(|(k, desc)| {
+            Line::from(vec![
+                Span::styled(
+                    format!(" {:<13} ", k),
+                    Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(desc, Style::default().fg(p.text)),
+            ])
+        })
+        .collect();
+
+    let block = Block::default()
+        .title(Span::styled(
+            " Keybindings ",
+            Style::default().fg(p.text).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(p.border_focus))
+        .style(Style::default().bg(p.bar_bg));
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(Paragraph::new(lines).block(block), popup);
 }
