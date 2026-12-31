@@ -2,9 +2,10 @@ mod config;
 mod poller;
 mod ui;
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc;
@@ -24,7 +25,8 @@ use ratatui::Terminal;
 
 use config::{load_enabled_hosts, resolve_gpu_use_root, HostProfile};
 use poller::{
-    fetch_log_tail, fetch_runpod_billing, probe_all_hosts, HostSnapshot, JobEntry, RunpodBilling,
+    fetch_log_tail, fetch_runpod_billing, probe_all_hosts, HostSnapshot, JobEntry, JobState,
+    RunpodBilling,
 };
 use ui::{render, AppView, FocusPane, RenderMetrics, ThemeMode};
 
@@ -155,6 +157,9 @@ fn main() -> io::Result<()> {
     let mut follow = true;
     let mut focus = FocusPane::Jobs;
     let mut theme = load_initial_theme();
+    let mut expand_multi_gpu = false;
+    let mut prev_job_states: HashMap<(String, String), JobState> = HashMap::new();
+    let mut alert_msg: Option<(String, bool)> = None;
     let mut filter_mode = false;
     let mut filter_query = String::new();
     let mut last_refresh = "--:--:--".to_string();
@@ -191,6 +196,27 @@ fn main() -> io::Result<()> {
                             .map(|j| (j.host_alias.clone(), j.fname.clone()));
                         hosts_cfg = hc;
                         snaps = s;
+                        if !prev_job_states.is_empty() {
+                            for j in &new_jobs {
+                                let k = (j.host_alias.clone(), j.fname.clone());
+                                if matches!(prev_job_states.get(&k), Some(JobState::Running)) {
+                                    if j.state == JobState::Ok {
+                                        alert_msg = Some((format!("DONE {}", j.session), false));
+                                        let _ = io::stdout().write_all(b"\x07");
+                                        let _ = io::stdout().flush();
+                                    } else if j.state == JobState::Err {
+                                        alert_msg = Some((format!("ERR {}", j.session), true));
+                                        let _ = io::stdout().write_all(b"\x07");
+                                        let _ = io::stdout().flush();
+                                    }
+                                }
+                            }
+                        }
+                        prev_job_states.clear();
+                        for j in &new_jobs {
+                            prev_job_states
+                                .insert((j.host_alias.clone(), j.fname.clone()), j.state.clone());
+                        }
                         jobs = new_jobs;
                         billing = b;
                         last_refresh = ts;
@@ -247,6 +273,8 @@ fn main() -> io::Result<()> {
                 follow,
                 focus,
                 theme,
+                expand_multi_gpu,
+                alert_msg: alert_msg.clone(),
                 filter_mode,
                 filter_query: &filter_query,
                 last_refresh: &last_refresh,
@@ -334,6 +362,9 @@ fn main() -> io::Result<()> {
                                     FocusPane::Logs => FocusPane::Jobs,
                                 };
                             }
+                            KeyCode::Char('e') => {
+                                expand_multi_gpu = !expand_multi_gpu;
+                            }
                             KeyCode::Char('m') => {
                                 theme = theme.toggle();
                                 save_theme(theme);
@@ -348,6 +379,7 @@ fn main() -> io::Result<()> {
                                 filter_mode = true;
                             }
                             KeyCode::Char('r') => {
+                                alert_msg = None;
                                 let _ = tx_status.send(());
                                 request_selected_log(&jobs, selected_job, &hosts_cfg, &tx_log);
                                 last_status_poll = Instant::now();

@@ -104,6 +104,8 @@ pub struct AppView<'a> {
     pub follow: bool,
     pub focus: FocusPane,
     pub theme: ThemeMode,
+    pub expand_multi_gpu: bool,
+    pub alert_msg: Option<(String, bool)>,
     pub filter_mode: bool,
     pub filter_query: &'a str,
     pub last_refresh: &'a str,
@@ -160,7 +162,8 @@ pub fn render(frame: &mut Frame, view: &AppView) -> RenderMetrics {
     render_footer(frame, root[2], view, &p);
 
     if area.width < 110 {
-        let gpu_lines = count_machine_lines(view.hosts).clamp(2, 7) as u16 + 2;
+        let max_gpu_h = if view.expand_multi_gpu { 12 } else { 7 };
+        let gpu_lines = count_machine_lines(view.hosts, view.expand_multi_gpu).clamp(2, max_gpu_h) as u16 + 2;
         let job_lines = (view.jobs.len().clamp(3, 6) as u16) + 2;
         let panes = Layout::default()
             .direction(Direction::Vertical)
@@ -182,7 +185,8 @@ pub fn render(frame: &mut Frame, view: &AppView) -> RenderMetrics {
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
             .split(root[1]);
-        let gpu_lines = count_machine_lines(view.hosts).clamp(3, 12) as u16 + 2;
+        let max_gpu_h = if view.expand_multi_gpu { 16 } else { 10 };
+        let gpu_lines = count_machine_lines(view.hosts, view.expand_multi_gpu).clamp(3, max_gpu_h) as u16 + 2;
         let left = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(gpu_lines), Constraint::Min(6)])
@@ -197,10 +201,10 @@ pub fn render(frame: &mut Frame, view: &AppView) -> RenderMetrics {
     }
 }
 
-fn count_machine_lines(hosts: &[HostSnapshot]) -> usize {
+fn count_machine_lines(hosts: &[HostSnapshot], expand_multi: bool) -> usize {
     let mut n = 0;
     for h in hosts {
-        if !h.online || h.gpus.is_empty() || h.gpus.len() > 2 {
+        if !h.online || h.gpus.is_empty() || (h.gpus.len() > 2 && !expand_multi) {
             n += 1;
         } else {
             n += h.gpus.len();
@@ -253,6 +257,18 @@ fn render_header(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) {
         Style::default().fg(p.muted),
     ));
 
+    if let Some((msg, is_err)) = &view.alert_msg {
+        let bg = if *is_err { p.err } else { p.ok };
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            format!(" {msg} "),
+            Style::default()
+                .fg(Color::White)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::default().bg(p.bar_bg)),
         area,
@@ -282,7 +298,7 @@ fn render_machines(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette, c
                 ]));
                 continue;
             }
-            if h.gpus.len() > 2 {
+            if h.gpus.len() > 2 && !view.expand_multi_gpu {
                 let idle_cnt = h.gpus.iter().filter(|g| g.mem_used_mb < 200).count();
                 let max_u = h.gpus.iter().map(|g| g.util_pct).max().unwrap_or(0);
                 let max_t = h.gpus.iter().filter_map(|g| g.temp_c).max();
@@ -358,9 +374,14 @@ fn render_machines(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette, c
         }
     }
 
+    let m_title = if view.expand_multi_gpu {
+        " Machines (expanded) "
+    } else {
+        " Machines (e:expand) "
+    };
     let block = Block::default()
         .title(Span::styled(
-            " Machines ",
+            m_title,
             Style::default().fg(p.text).add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
@@ -431,6 +452,26 @@ fn render_jobs(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
+fn extract_progress_pin(lines: &[String]) -> Option<String> {
+    for l in lines.iter().rev().take(40) {
+        let trimmed = l.trim();
+        if trimmed.contains("%|") {
+            let pct_part = trimmed.split("%|").next().unwrap_or("").trim();
+            let pct = pct_part.split_whitespace().last().unwrap_or("");
+            let right = trimmed.rsplit('|').next().unwrap_or("").trim();
+            if !pct.is_empty() && !right.is_empty() {
+                return Some(format!("{pct}% {right}"));
+            }
+        }
+        if let Some(idx) = trimmed.find("[step ") {
+            if let Some(end) = trimmed[idx..].find(']') {
+                return Some(trimmed[idx + 1..idx + end].to_string());
+            }
+        }
+    }
+    None
+}
+
 fn render_logs(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) -> u16 {
     let title = if let Some(job) = view.jobs.get(view.selected_job) {
         let mode = if view.follow { "FOLLOW" } else { "SCROLL" };
@@ -439,8 +480,11 @@ fn render_logs(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) -> u1
         } else {
             format!(" /{}/", view.filter_query)
         };
+        let pin = extract_progress_pin(view.log_lines)
+            .map(|s| format!(" | {s}"))
+            .unwrap_or_default();
         format!(
-            " Live Log [{}] {} ({mode}{filt}) ",
+            " Log [{}] {} ({mode}{filt}){pin} ",
             job.host_alias, job.session
         )
     } else {
@@ -504,7 +548,7 @@ fn render_footer(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) {
     let text = if view.filter_mode {
         format!(" Filter: {}_  (Enter apply, Esc clear)", view.filter_query)
     } else {
-        " j/k:move  wheel/PgUpDn:log  Tab:focus  f:follow  m:theme  /:filter  r:refresh  q:quit"
+        " j/k:move  wheel:log  Tab:focus  e:gpus  f:follow  m:theme  /:filter  r:refresh  q:quit"
             .to_string()
     };
     frame.render_widget(
