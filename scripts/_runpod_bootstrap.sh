@@ -97,6 +97,11 @@ PY
 fi
 
 echo "[3/4] Installing base tools and Python dependencies via uv on local NVMe..."
+TARGET_TZ="${GPU_TIMEZONE:-}"
+if [[ -z "$TARGET_TZ" && -L /etc/localtime ]]; then
+  TARGET_TZ="$(readlink /etc/localtime | sed 's|.*/zoneinfo/||')"
+fi
+TARGET_TZ="${TARGET_TZ:-Asia/Seoul}"
 ssh "${SSH_OPTS[@]}" "root@${HOST}" "bash -lc '
   set -euo pipefail
   export PATH=\"\$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:\$PATH\"
@@ -104,8 +109,15 @@ ssh "${SSH_OPTS[@]}" "root@${HOST}" "bash -lc '
   for cmd in tmux unzip rsync rclone; do
     command -v \"\$cmd\" >/dev/null 2>&1 || missing=1
   done
+  if [[ ! -f /usr/share/zoneinfo/${TARGET_TZ} ]]; then
+    missing=1
+  fi
   if [[ \"\$missing\" -eq 1 ]]; then
-    apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tmux unzip rsync rclone >/dev/null
+    apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tmux unzip rsync rclone tzdata >/dev/null
+  fi
+  if [[ -f /usr/share/zoneinfo/${TARGET_TZ} ]]; then
+    ln -snf /usr/share/zoneinfo/${TARGET_TZ} /etc/localtime
+    printf \"%s\\n\" \"${TARGET_TZ}\" > /etc/timezone
   fi
   command -v uv >/dev/null || curl -4 -LsSf https://astral.sh/uv/install.sh | sh >/dev/null
   cd $(printf '%q' "$REMOTE_PROJ")
@@ -139,6 +151,7 @@ PY
     fi
   fi
   cat > $(printf '%q' "$REMOTE_PROJ")/.runpod_env <<\"EOF\"
+export TZ=${TARGET_TZ}
 export PYTHONPATH=${REMOTE_PROJ}/src:${REMOTE_PROJ}
 export HF_HOME=/tmp/hf_cache
 export HF_HUB_CACHE=/tmp/hf_cache/hub
