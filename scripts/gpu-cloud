@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Vendor-agnostic ephemeral cloud/cluster GPU manager dispatching to scripts/providers/<provider>.sh.
+set -euo pipefail
+
+SELF_PATH="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")"
+SCRIPT_DIR="$(dirname "$SELF_PATH")"
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/_common.sh"
+
+PROVIDER="${GPU_CLOUD_PROVIDER:-runpod}"
+
+usage() {
+  local avail=""
+  for f in "${SCRIPT_DIR}/providers/"*.sh; do
+    [[ -f "$f" ]] || continue
+    avail+="$(basename "$f" .sh) "
+  done
+  cat <<EOF
+Usage: gpu-cloud [--provider <name>] [--name <slot>] <command> [args...]
+
+Providers: ${avail:-runpod} (default: ${PROVIDER}; override via --provider or GPU_CLOUD_PROVIDER)
+
+Commands:
+  stock                 Show available GPUs, stock, and pricing/capacity
+  up [flags] --yes      Provision and bootstrap an ephemeral GPU pod/instance
+  sync                  Sync local code to the target pod slot
+  run [flags] <sess> -- <cmd...>   Run a job with autonomous NAS backup and cleanup
+  logs <sess> [lines]   Show GPU utilization and recent job log lines
+  pull <subpath>        Pull outputs locally and archive to NAS
+  finish <subpath>      Pull, archive to NAS, and delete the pod slot
+  status                Show active cloud pods and prune deleted local slots
+  down [--all]          Delete one pod slot or all tracked slots
+EOF
+}
+
+PASS_ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --provider|-P)
+      PROVIDER="$2"
+      shift 2
+      ;;
+    -h|--help)
+      if [[ "${#PASS_ARGS[@]}" -eq 0 ]]; then
+        usage
+        exit 0
+      fi
+      PASS_ARGS+=("$1")
+      shift
+      ;;
+    *)
+      PASS_ARGS+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [[ "${#PASS_ARGS[@]}" -eq 0 ]]; then
+  usage
+  exit 2
+fi
+
+PROVIDER_SCRIPT="${SCRIPT_DIR}/providers/${PROVIDER}.sh"
+if [[ ! -f "$PROVIDER_SCRIPT" ]]; then
+  echo "Unknown cloud provider '${PROVIDER}'. Expected ${PROVIDER_SCRIPT}." >&2
+  exit 2
+fi
+
+exec bash "$PROVIDER_SCRIPT" "${PASS_ARGS[@]}"

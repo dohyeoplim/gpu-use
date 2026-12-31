@@ -145,23 +145,27 @@ if [[ -n "$QUEUE_FILE" ]]; then
 fi
 
 if [[ "${GPU_EPHEMERAL:-0}" == "1" ]]; then
+  provider="${GPU_CLOUD_PROVIDER:-runpod}"
   slot="default"
-  if [[ "$GPU_HOST_ALIAS" == runpod-* ]]; then
+  if [[ "$GPU_HOST_ALIAS" == "${provider}-"* ]]; then
+    slot="${GPU_HOST_ALIAS#${provider}-}"
+  elif [[ "$GPU_HOST_ALIAS" == runpod-* ]]; then
+    provider="runpod"
     slot="${GPU_HOST_ALIAS#runpod-}"
   fi
-  rp_args=(--name "$slot" run)
-  [[ "$NO_AUTO_STOP" -eq 1 ]] && rp_args+=(--no-auto-stop)
-  [[ "$LOCAL_WATCHDOG" -eq 1 ]] && rp_args+=(--local-watchdog)
-  [[ -n "$MAX_MIN" ]] && rp_args+=(--max-min "$MAX_MIN")
+  cloud_args=(--provider "$provider" --name "$slot" run)
+  [[ "$NO_AUTO_STOP" -eq 1 ]] && cloud_args+=(--no-auto-stop)
+  [[ "$LOCAL_WATCHDOG" -eq 1 ]] && cloud_args+=(--local-watchdog)
+  [[ -n "$MAX_MIN" ]] && cloud_args+=(--max-min "$MAX_MIN")
   if [[ -n "$NAS_BACKUP" ]]; then
-    rp_args+=(--nas-backup "$NAS_BACKUP")
+    cloud_args+=(--nas-backup "$NAS_BACKUP")
   elif [[ -n "$PUSH_SPEC" ]]; then
     src_sub="${PUSH_SPEC%%:*}"
     src_sub="${src_sub#outputs/}"
-    rp_args+=(--nas-backup "$src_sub")
+    cloud_args+=(--nas-backup "$src_sub")
   fi
-  [[ -n "$PROJECT_NAME" ]] && rp_args+=(--project "$PROJECT_NAME")
-  exec "$GPU_USE_SCRIPTS_DIR/gpu-runpod" "${rp_args[@]}" "$SESSION_NAME" -- "${CMD_ARGS[@]}"
+  [[ -n "$PROJECT_NAME" ]] && cloud_args+=(--project "$PROJECT_NAME")
+  exec "$GPU_USE_SCRIPTS_DIR/gpu-cloud" "${cloud_args[@]}" "$SESSION_NAME" -- "${CMD_ARGS[@]}"
 fi
 
 if [[ "$EXPLICIT_ENV_TYPE" -eq 0 && -n "${GPU_ENV_TYPE:-}" ]]; then

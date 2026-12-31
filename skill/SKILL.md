@@ -8,7 +8,7 @@ description: >-
 
 # gpu-use
 
-Global CLI wrappers in `~/.local/bin`: `gpu-host`, `gpu-nas`, `gpu-setup`, `gpu-status`, `gpu-sync`, `gpu-run`, `gpu-logs`, `gpu-tui`, `gpu-shell`, `gpu-tunnel`, and `gpu-runpod`.
+Global CLI wrappers in `~/.local/bin`: `gpu-host`, `gpu-nas`, `gpu-setup`, `gpu-status`, `gpu-sync`, `gpu-run`, `gpu-logs`, `gpu-tui`, `gpu-shell`, `gpu-tunnel`, `gpu-cloud` (pluggable `--provider runpod|k8s`, with `gpu-runpod` as a backward-compatible alias).
 
 ## Rules
 
@@ -80,20 +80,22 @@ gpu-nas runs -n 20
 - NAS subpaths always resolve under `<nas.remote_root>/` (no automatic project prefix). To use a different NAS base folder for a specific project (outside the default `hosts.local.toml` `[nas].remote_root`), set `GPU_NAS_ROOT="Research/OtherLab"` in a project-local `.gpu-use.env` file, export `GPU_NAS_ROOT`, or pass `--nas-root <path>` to `gpu-nas` / `gpu-runpod`.
 - Host-side relative `<src>`/`<dst>` paths resolve under local `$PWD` for `--host local` (default), or `~/<host.remote_root>/<project>/` (or `<docker_workdir>/<project>/`) for `--host <alias>` (override with `-p <name>` or `--raw-path`).
 
-### 5. Ephemeral Cloud GPU (`gpu-runpod`)
+### 5. Ephemeral Cloud / Cluster GPU (`gpu-cloud`)
 
 ```bash
-gpu-runpod stock                                          # live balance + US/CA GPU stock and $/hr
-gpu-runpod status                                         # live balance + all pods with slot & watchdog state
-gpu-runpod [--name <slot>] up [--gpu "<gpu_id>"] [--dc "US-NC-2,US-NC-3"] [--disk 100] [--vol 30] \
+gpu-cloud [--provider runpod|k8s] stock                   # live balance/capacity & GPU stock
+gpu-cloud [--provider runpod|k8s] status                  # active pods + auto-prune deleted slots
+gpu-cloud [--provider runpod] [--name <slot>] up [--gpu "<gpu_id>"] [--dc "US-NC-2,US-NC-3"] [--disk 100] [--vol 30] \
   [--min-mbps 25] [--extra-pkgs "pkg1 pkg2"] [--setup-hook scripts/fetch.sh] --yes
-gpu-runpod [--name <slot>] sync                           # push code allowlist to target pod slot
-gpu-runpod [--name <slot>] run [--no-auto-stop] [--local-watchdog] [--max-min 180] [--nas-backup <subpath>] <session> -- <command...>
-gpu-runpod [--name <slot>] logs <session> [lines]         # non-interactive GPU util + tail of run log
-gpu-runpod [--name <slot>] pull <subpath> [local_dir] [--no-nas]
-gpu-runpod [--name <slot>] finish <subpath>               # pull, archive to NAS, and delete pod slot
-gpu-runpod [--name <slot>] down [--all]                   # delete one pod slot or all tracked slots
+gpu-cloud [--provider runpod] [--name <slot>] sync        # push code allowlist to target pod slot
+gpu-cloud [--provider runpod] [--name <slot>] run [--no-auto-stop] [--local-watchdog] [--max-min 180] [--nas-backup <subpath>] <session> -- <command...>
+gpu-cloud [--provider runpod] [--name <slot>] logs <session> [lines]
+gpu-cloud [--provider runpod] [--name <slot>] pull <subpath> [local_dir] [--no-nas]
+gpu-cloud [--provider runpod] [--name <slot>] finish <subpath>
+gpu-cloud [--provider runpod|k8s] [--name <slot>] down [--all]
 ```
+
+- `gpu-runpod` is a backward-compatible alias for `gpu-cloud --provider runpod`. Set `GPU_CLOUD_PROVIDER` in `.gpu-use.env` to change the default provider per project.
 
 - **Defaults & flags**: `gpu-runpod up` defaults to `NVIDIA RTX PRO 6000 Blackwell Server Edition` (96 GB; check live `$/hr` via `gpu-runpod stock`), template `runpod-torch-v280`, internal CUDA floor `12.8`, 100 GB container NVMe (`--disk`), 30 GB `/workspace` volume (`--vol`), US region by default (pass `--dc "CA-..."` for Canada; never deploy to `EUR-IS-*`), and a 25 MB/s IPv4 HuggingFace speed gate. Omitting `--yes` runs a dry-run.
 - **Failure recovery on `up`**: Exit code `42` means the pod failed the speed gate and was auto-deleted (safe to retry with another `--dc`). Any other non-zero exit leaves a live billing pod that must be deleted with `gpu-runpod down` before retrying.

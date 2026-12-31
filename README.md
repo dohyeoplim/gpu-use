@@ -96,18 +96,21 @@ gpu-run --host auto --min-vram 24 --sync . -n 1 -s eval-v2 -- python eval.py
 gpu-run --host runpod -s suite --max-min 180 --nas-backup exp1 --queue jobs.txt
 ```
 
-### Multi-Pod Runpod Workflow
+### Cloud / Cluster GPU Workflow (`gpu-cloud`)
+
+`gpu-cloud` dispatches to pluggable providers under `scripts/providers/` (`runpod` default, `k8s` included; `gpu-runpod` remains a backward-compatible alias):
 
 ```bash
-gpu-runpod stock
-gpu-runpod --name qwen3 up --gpu "NVIDIA RTX PRO 6000 Blackwell Server Edition" --yes
-gpu-runpod --name a100 up --gpu "NVIDIA A100-SXM4-80GB" --yes
+gpu-cloud --provider runpod stock
+gpu-cloud --name qwen3 up --gpu "NVIDIA RTX PRO 6000 Blackwell Server Edition" --yes
+gpu-cloud --name a100  up --gpu "NVIDIA A100-SXM4-80GB" --yes
 
 gpu-run --host runpod-qwen3 -s qwen3 --max-min 180 --nas-backup exp/qwen3 -- python train.py
 gpu-run --host runpod-a100  -s a100  --max-min 180 --nas-backup exp/a100  -- python train.py
 
-gpu-runpod status
-gpu-runpod down --all
+gpu-cloud status
+gpu-cloud down --all
+gpu-cloud --provider k8s stock
 ```
 
 Each pod runs autonomously with an internal `timeout <max_min>m`, archives logs to NAS, verifies `--nas-backup` with `rclone check --size-only`, and self-deletes on verified success (or self-stops on failure/OOM/timeout so GPU billing drops to `$0/hr`).
@@ -127,7 +130,8 @@ Designed for both wide terminals and narrow side-by-side `tmux` panes alongside 
 | --- | --- |
 | `gpu-tui` | Lightweight Rust TUI for live multi-host GPUs, Runpod billing, jobs, and streaming logs |
 | `gpu-run` | Unified launcher for persistent hosts and Runpod pods (`--host auto`, `--queue`, `--push-on-done`, `--nas-backup`) |
-| `gpu-runpod` | Ephemeral Runpod multi-pod lifecycle (`stock`, `up`, `sync`, `run`, `logs`, `pull`, `finish`, `status`, `down`) |
+| `gpu-cloud` | Vendor-agnostic ephemeral cloud/cluster GPU manager (`--provider runpod\|k8s`, multi-pod `--name <slot>`) |
+| `gpu-runpod` | Backward-compatible alias for `gpu-cloud --provider runpod` |
 | `gpu-status` | Show GPU memory, utilization, owners, tmux claims, and disk space (`--all` checks all hosts) |
 | `gpu-logs` | View, grep, follow, or attach to job logs (`-a`, `-f`, `-g`, `-i`, `-t`, `--all-hosts`) |
 | `gpu-sync` | Push/pull code with `rsync` while protecting `data/`, `outputs/`, `checkpoints/`, `.venv/`, and weights |
