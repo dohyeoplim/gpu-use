@@ -1,6 +1,6 @@
 # gpu-use
 
-CLI wrappers and a lightweight TUI for running and monitoring ML jobs across Linux GPU servers, cloud GPUs, and a NAS.
+Multi-host CLI wrappers and a lightweight TUI for running and monitoring ML jobs across Linux GPU servers, cloud GPUs, and a NAS.
 
 ## Install
 
