@@ -480,7 +480,7 @@ fn extract_progress_pin(lines: &[String]) -> Option<String> {
 }
 
 fn render_logs(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) -> u16 {
-    let title = if let Some(job) = view.jobs.get(view.selected_job) {
+    let title = if view.jobs.get(view.selected_job).is_some() {
         let mode = if view.follow { "FOLLOW" } else { "SCROLL" };
         let filt = if view.filter_query.is_empty() {
             String::new()
@@ -490,12 +490,9 @@ fn render_logs(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) -> u1
         let pin = extract_progress_pin(view.log_lines)
             .map(|s| format!(" | {s}"))
             .unwrap_or_default();
-        format!(
-            " Log [{}] {} ({mode}{filt}){pin} ",
-            job.host_alias, job.session
-        )
+        format!(" {mode}{filt}{pin} ")
     } else {
-        " Live Log ".to_string()
+        " Log ".to_string()
     };
 
     let border_col = if view.focus == FocusPane::Logs {
