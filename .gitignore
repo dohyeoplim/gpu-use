@@ -13,3 +13,5 @@ datasets/
 *.pth
 *.ckpt
 *.safetensors
+
+tui/target/

@@ -1,0 +1,341 @@
+use std::process::{Command, Stdio};
+use std::thread;
+
+use serde_json::Value;
+
+use crate::config::{shell_quote, HostProfile};
+
+#[derive(Clone, Debug)]
+pub struct GpuInfo {
+    pub index: usize,
+    pub name: String,
+    pub mem_used_mb: u64,
+    pub mem_total_mb: u64,
+    pub util_pct: u8,
+}
+
+#[derive(Clone, Debug)]
+pub struct HostSnapshot {
+    pub alias: String,
+    pub online: bool,
+    pub ephemeral: bool,
+    pub gpus: Vec<GpuInfo>,
+    pub my_used: usize,
+    pub max_gpus: usize,
+    pub disk_free_gb: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JobState {
+    Running,
+    Ok,
+    Err,
+    Other,
+}
+
+#[derive(Clone, Debug)]
+pub struct JobEntry {
+    pub host_alias: String,
+    pub fname: String,
+    pub session: String,
+    pub state: JobState,
+    pub sort_key: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RunpodBilling {
+    pub balance: f64,
+    pub spend_per_hr: f64,
+    pub available: bool,
+}
+
+pub fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for ch in chars.by_ref() {
+                    if ('@'..='~').contains(&ch) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn extract_timestamp_key(fname: &str) -> String {
+    let bytes = fname.as_bytes();
+    if bytes.len() >= 15 {
+        for i in 0..=bytes.len() - 15 {
+            if bytes[i + 8] == b'-'
+                && bytes[i..i + 8].iter().all(|b| b.is_ascii_digit())
+                && bytes[i + 9..i + 15].iter().all(|b| b.is_ascii_digit())
+            {
+                return fname[i..i + 15].to_string();
+            }
+        }
+    }
+    "00000000-000000".to_string()
+}
+
+fn detect_job_state(clean_summary: &str) -> JobState {
+    if clean_summary.contains("RUN") {
+        JobState::Running
+    } else if clean_summary.contains("ERR") || clean_summary.contains("FAIL") {
+        JobState::Err
+    } else if clean_summary.contains("OK") || clean_summary.contains("DONE") {
+        JobState::Ok
+    } else {
+        JobState::Other
+    }
+}
+
+fn run_ssh(host: &HostProfile, remote_cmd: &str, timeout_sec: u64) -> Result<String, String> {
+    let mut args = host.ssh_args(Some(timeout_sec), false);
+    args.push(host.wrap_remote_cmd(remote_cmd, false));
+    let output = Command::new("ssh")
+        .args(&args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr
+            .lines()
+            .last()
+            .unwrap_or("ssh failed")
+            .trim()
+            .to_string();
+        Err(msg)
+    }
+}
+
+fn parse_gpu_status(host: &HostProfile, raw: &str) -> HostSnapshot {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            let mut gpus = Vec::new();
+            if let Some(arr) = v.get("gpus").and_then(|x| x.as_array()) {
+                for g in arr {
+                    let index = g.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                    let name = g
+                        .get("name")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("GPU")
+                        .replace("NVIDIA ", "")
+                        .replace("GeForce ", "");
+                    let mem_used_mb = g.get("mem_used").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let mem_total_mb = g.get("mem_total").and_then(|x| x.as_u64()).unwrap_or(1);
+                    let util_pct = g.get("util").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+                    gpus.push(GpuInfo {
+                        index,
+                        name,
+                        mem_used_mb,
+                        mem_total_mb,
+                        util_pct,
+                    });
+                }
+            }
+            let my_used = v
+                .get("my_total_gpus")
+                .and_then(|x| x.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let max_gpus = v
+                .get("max_gpus")
+                .and_then(|x| x.as_u64())
+                .map(|x| x as usize)
+                .unwrap_or(host.max_gpus);
+            let disk_free_gb = v.get("disk_free_gb").and_then(|x| x.as_u64());
+            return HostSnapshot {
+                alias: host.alias.clone(),
+                online: true,
+                ephemeral: host.ephemeral,
+                gpus,
+                my_used,
+                max_gpus,
+                disk_free_gb,
+                error: None,
+            };
+        }
+    }
+
+    let mut gpus = Vec::new();
+    for line in trimmed.lines() {
+        let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+        if parts.len() >= 5 {
+            if let Ok(index) = parts[0].parse::<usize>() {
+                let name = parts[1].replace("NVIDIA ", "").replace("GeForce ", "");
+                let mem_used_mb = parts[2].parse::<u64>().unwrap_or(0);
+                let mem_total_mb = parts[3].parse::<u64>().unwrap_or(1);
+                let util_pct = parts[4].parse::<u8>().unwrap_or(0);
+                gpus.push(GpuInfo {
+                    index,
+                    name,
+                    mem_used_mb,
+                    mem_total_mb,
+                    util_pct,
+                });
+            }
+        }
+    }
+    let my_used = gpus.iter().filter(|g| g.mem_used_mb >= 200).count();
+    HostSnapshot {
+        alias: host.alias.clone(),
+        online: true,
+        ephemeral: host.ephemeral,
+        gpus,
+        my_used,
+        max_gpus: host.max_gpus,
+        disk_free_gb: None,
+        error: None,
+    }
+}
+
+fn probe_single_host(host: HostProfile) -> (HostSnapshot, Vec<JobEntry>) {
+    let status_cmd = format!(
+        "if [ -f \"$HOME/bin/gpu-guard.py\" ]; then \
+            GPU_MAX_PER_USER={} python3 \"$HOME/bin/gpu-guard.py\" status --json; \
+         else \
+            nvidia-smi --query-gpu=index,name,memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits; \
+         fi; \
+         printf '\\n__GPU_TUI_JOBS__\\n'; \
+         if [ -f \"$HOME/bin/gpu-logs.py\" ]; then \
+            python3 \"$HOME/bin/gpu-logs.py\" --picker 2>/dev/null || true; \
+         fi",
+        host.max_gpus
+    );
+
+    match run_ssh(&host, &status_cmd, 4) {
+        Ok(out) => {
+            let (gpu_part, jobs_part) = match out.split_once("__GPU_TUI_JOBS__") {
+                Some((a, b)) => (a, b),
+                None => (out.as_str(), ""),
+            };
+            let snap = parse_gpu_status(&host, gpu_part);
+            let mut jobs = Vec::new();
+            for row in jobs_part.lines() {
+                let row = row.trim();
+                if row.is_empty() {
+                    continue;
+                }
+                let mut cols = row.splitn(3, '\t');
+                let fname = cols.next().unwrap_or("").trim().to_string();
+                let session = cols.next().unwrap_or("").trim().to_string();
+                let summary_raw = cols.next().unwrap_or("").trim();
+                if fname.is_empty() {
+                    continue;
+                }
+                let clean = strip_ansi(summary_raw);
+                let state = detect_job_state(&clean);
+                let sort_key = extract_timestamp_key(&fname);
+                jobs.push(JobEntry {
+                    host_alias: host.alias.clone(),
+                    fname,
+                    session,
+                    state,
+                    sort_key,
+                });
+            }
+            (snap, jobs)
+        }
+        Err(err) => (
+            HostSnapshot {
+                alias: host.alias.clone(),
+                online: false,
+                ephemeral: host.ephemeral,
+                gpus: Vec::new(),
+                my_used: 0,
+                max_gpus: host.max_gpus,
+                disk_free_gb: None,
+                error: Some(err),
+            },
+            Vec::new(),
+        ),
+    }
+}
+
+pub fn probe_all_hosts(hosts: &[HostProfile]) -> (Vec<HostSnapshot>, Vec<JobEntry>) {
+    let mut handles = Vec::new();
+    for h in hosts {
+        let h_clone = h.clone();
+        handles.push(thread::spawn(move || probe_single_host(h_clone)));
+    }
+    let mut snaps = Vec::new();
+    let mut jobs = Vec::new();
+    for handle in handles {
+        if let Ok((s, mut j)) = handle.join() {
+            snaps.push(s);
+            jobs.append(&mut j);
+        }
+    }
+    jobs.sort_by(|a, b| {
+        let a_run = a.state == JobState::Running;
+        let b_run = b.state == JobState::Running;
+        b_run
+            .cmp(&a_run)
+            .then_with(|| b.sort_key.cmp(&a.sort_key))
+            .then_with(|| a.host_alias.cmp(&b.host_alias))
+    });
+    (snaps, jobs)
+}
+
+pub fn fetch_runpod_billing() -> RunpodBilling {
+    let Ok(output) = Command::new("runpodctl")
+        .arg("user")
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return RunpodBilling::default();
+    };
+    if !output.status.success() {
+        return RunpodBilling::default();
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(&output.stdout) else {
+        return RunpodBilling::default();
+    };
+    RunpodBilling {
+        balance: v
+            .get("clientBalance")
+            .and_then(|x| x.as_f64())
+            .unwrap_or(0.0),
+        spend_per_hr: v
+            .get("currentSpendPerHr")
+            .and_then(|x| x.as_f64())
+            .unwrap_or(0.0),
+        available: true,
+    }
+}
+
+pub fn fetch_log_tail(host: &HostProfile, fname: &str, lines: usize) -> Vec<String> {
+    let cmd = format!(
+        "if [ -f \"$HOME/bin/gpu-logs.py\" ]; then \
+            python3 \"$HOME/bin/gpu-logs.py\" -n {} -- {}; \
+         else \
+            tail -n {} \"$HOME/logs/\"{}; \
+         fi",
+        lines,
+        shell_quote(fname),
+        lines,
+        shell_quote(fname)
+    );
+    match run_ssh(host, &cmd, 4) {
+        Ok(raw) => raw
+            .lines()
+            .map(|l| {
+                let last_cr = l.rsplit('\r').next().unwrap_or(l);
+                strip_ansi(last_cr)
+            })
+            .collect(),
+        Err(e) => vec![format!("[ssh error] {e}")],
+    }
+}
