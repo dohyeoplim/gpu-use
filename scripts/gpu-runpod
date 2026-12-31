@@ -305,10 +305,21 @@ cmd_run() {
     stop_pod_watchdog "$POD_ID"
     local del_flag=0
     [[ -n "$nas_backup" && -n "$nas_base" ]] && del_flag=1
-    nohup "${SCRIPT_DIR}/_runpod_watchdog.sh" \
+    local wd_pid
+    wd_pid="$(python3 -c '
+import subprocess, sys
+p = subprocess.Popen(
+    sys.argv[1:],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    start_new_session=True,
+    close_fds=True,
+)
+print(p.pid)
+' "${SCRIPT_DIR}/_runpod_watchdog.sh" \
       "$POD_ID" "$POD_IP" "$POD_PORT" "$session" "$max_min" "$del_flag" \
-      "${PWD}/outputs/logs/runpod" "$nas_log_base" "$STATE_FILE" >/dev/null 2>&1 &
-    local wd_pid=$!
+      "${PWD}/outputs/logs/runpod" "$nas_log_base" "$STATE_FILE")"
     printf '%s\n' "$wd_pid" > "/tmp/runpod_watchdog_${POD_ID}.pid"
     echo "Local watchdog started (pid=${wd_pid}, max=${max_min}m, auto_delete_on_nas_verify=${del_flag}, log=/tmp/runpod_watchdog_${POD_ID}_${session}.log)"
   fi

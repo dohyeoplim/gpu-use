@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 if [[ $# -lt 8 ]]; then
   echo "Usage: $0 <pod_id> <ssh_host> <ssh_port> <session> <max_minutes> <delete_on_verified> <local_log_dir> <nas_log_uri> [state_file]" >&2
