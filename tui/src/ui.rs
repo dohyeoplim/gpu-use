@@ -397,6 +397,7 @@ fn render_machines(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette, c
 }
 
 fn render_jobs(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) {
+    let inner_w = area.width.saturating_sub(4) as usize;
     let items: Vec<ListItem> = if view.jobs.is_empty() {
         vec![ListItem::new(Span::styled(
             "No jobs found yet...",
@@ -417,14 +418,25 @@ fn render_jobs(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) {
                 } else {
                     j.session.as_str()
                 };
-                ListItem::new(Line::from(vec![
+                let mut spans = vec![
                     Span::styled(
                         format!("{badge} "),
                         Style::default().fg(b_col).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(format!("[{}] ", j.host_alias), Style::default().fg(p.accent)),
                     Span::styled(label.to_string(), Style::default().fg(p.text)),
-                ]))
+                ];
+                if let Some(prog) = &j.progress {
+                    let left_len = 4 + j.host_alias.len() + 3 + label.chars().count();
+                    let right_len = prog.chars().count();
+                    let pad = inner_w.saturating_sub(left_len + right_len).max(1);
+                    spans.push(Span::raw(" ".repeat(pad)));
+                    spans.push(Span::styled(
+                        prog.clone(),
+                        Style::default().fg(p.warn).add_modifier(Modifier::BOLD),
+                    ));
+                }
+                ListItem::new(Line::from(spans))
             })
             .collect()
     };

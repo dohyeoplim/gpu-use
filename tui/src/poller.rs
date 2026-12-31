@@ -37,6 +37,7 @@ pub struct JobEntry {
     pub fname: String,
     pub session: String,
     pub state: JobState,
+    pub progress: Option<String>,
     pub sort_key: String,
 }
 
@@ -80,6 +81,37 @@ fn extract_timestamp_key(fname: &str) -> String {
         }
     }
     "00000000-000000".to_string()
+}
+
+pub fn extract_compact_progress(text: &str) -> Option<String> {
+    if let Some(pos) = text.find("%|") {
+        let left = text[..pos].trim();
+        let pct = left.split_whitespace().last().unwrap_or("");
+        if pct.chars().all(|c| c.is_ascii_digit()) && !pct.is_empty() {
+            return Some(format!("{pct}%"));
+        }
+    }
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'[' {
+            if let Some(rel_end) = text[i + 1..].find(']') {
+                let inner = text[i + 1..i + 1 + rel_end].trim();
+                let candidate = inner.strip_prefix("step ").unwrap_or(inner).trim();
+                if let Some((a, b)) = candidate.split_once('/') {
+                    let a = a.trim();
+                    let b = b.trim();
+                    if !a.is_empty()
+                        && !b.is_empty()
+                        && a.chars().all(|c| c.is_ascii_digit())
+                        && b.chars().all(|c| c.is_ascii_digit())
+                    {
+                        return Some(format!("{a}/{b}"));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn detect_job_state(clean_summary: &str) -> JobState {
@@ -227,12 +259,18 @@ fn probe_single_host(host: HostProfile) -> (HostSnapshot, Vec<JobEntry>) {
                 }
                 let clean = strip_ansi(summary_raw);
                 let state = detect_job_state(&clean);
+                let progress = if state == JobState::Running {
+                    extract_compact_progress(&clean)
+                } else {
+                    None
+                };
                 let sort_key = extract_timestamp_key(&fname);
                 jobs.push(JobEntry {
                     host_alias: host.alias.clone(),
                     fname,
                     session,
                     state,
+                    progress,
                     sort_key,
                 });
             }

@@ -25,8 +25,8 @@ use ratatui::Terminal;
 
 use config::{load_enabled_hosts, resolve_gpu_use_root, HostProfile};
 use poller::{
-    fetch_log_tail, fetch_runpod_billing, probe_all_hosts, HostSnapshot, JobEntry, JobState,
-    RunpodBilling,
+    extract_compact_progress, fetch_log_tail, fetch_runpod_billing, probe_all_hosts, HostSnapshot,
+    JobEntry, JobState, RunpodBilling,
 };
 use ui::{render, AppView, FocusPane, RenderMetrics, ThemeMode};
 
@@ -245,8 +245,18 @@ fn main() -> io::Result<()> {
                         fname,
                         lines,
                     } => {
-                        if let Some(cur) = jobs.get(selected_job) {
+                        if let Some(cur) = jobs.get_mut(selected_job) {
                             if cur.host_alias == host_alias && cur.fname == fname {
+                                if cur.state == JobState::Running {
+                                    if let Some(prog) = lines
+                                        .iter()
+                                        .rev()
+                                        .take(30)
+                                        .find_map(|l| extract_compact_progress(l))
+                                    {
+                                        cur.progress = Some(prog);
+                                    }
+                                }
                                 log_lines = lines;
                             }
                         }
