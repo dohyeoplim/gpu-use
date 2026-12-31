@@ -186,6 +186,7 @@ print('unknown')
     --volume-in-gb "$vol_gb"
     --ports "22/tcp"
     --wait
+    --wait-timeout 2m30s
   )
   if [[ -n "$dc_ids" ]]; then
     create_args+=(--data-center-ids "$dc_ids")

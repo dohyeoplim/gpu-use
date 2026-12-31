@@ -103,6 +103,7 @@ if [[ -z "$TARGET_TZ" && -L /etc/localtime ]]; then
   TARGET_TZ="$(readlink /etc/localtime | sed 's|.*/zoneinfo/||')"
 fi
 TARGET_TZ="${TARGET_TZ:-Asia/Seoul}"
+EXTRA_PKGS_B64="$(printf '%s' "$EXTRA_PKGS" | base64 | tr -d '\n')"
 ssh "${SSH_OPTS[@]}" "root@${HOST}" "bash -lc '
   set -euo pipefail
   export PATH=\"/opt/conda/bin:/venv/main/bin:\$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:\$PATH\"
@@ -134,8 +135,8 @@ open(\\\"/tmp/constraints.txt\\\", \\\"w\\\").write(\\\"\\\\n\\\".join(lines) + 
 \"
   PY_BIN=\"\$(command -v python3)\"
   UV_CACHE_DIR=/tmp/uv uv pip install -q --python \"\$PY_BIN\" --break-system-packages -c /tmp/constraints.txt hf_transfer
-  if [[ -n $(printf '%q' "$EXTRA_PKGS") ]]; then
-    printf \"%s\\n\" $(printf '%q' "$EXTRA_PKGS") | tr \" \" \"\\n\" | grep -v \"^\$\" > /tmp/extra_pkgs.txt || true
+  if [[ -n \"${EXTRA_PKGS_B64}\" ]]; then
+    printf \"%s\" \"${EXTRA_PKGS_B64}\" | base64 -d | tr \" \" \"\\n\" | grep -v \"^\$\" > /tmp/extra_pkgs.txt || true
     if [[ -s /tmp/extra_pkgs.txt ]]; then
       UV_CACHE_DIR=/tmp/uv uv pip install -q --python \"\$PY_BIN\" --break-system-packages -c /tmp/constraints.txt -r /tmp/extra_pkgs.txt
     fi
