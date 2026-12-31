@@ -354,7 +354,24 @@ fn main() -> io::Result<()> {
                         {
                             break;
                         }
-                        match key.code {
+                        let mapped_code = match key.code {
+                            KeyCode::Char('ㅂ' | 'ㅃ') => KeyCode::Char('q'),
+                            KeyCode::Char('ㄷ' | 'ㄸ') => KeyCode::Char('e'),
+                            KeyCode::Char('ㅡ') => KeyCode::Char('m'),
+                            KeyCode::Char('ㄹ') => KeyCode::Char('f'),
+                            KeyCode::Char('ㄱ' | 'ㄲ') => KeyCode::Char('r'),
+                            KeyCode::Char('ㅓ') => KeyCode::Char('j'),
+                            KeyCode::Char('ㅏ') => KeyCode::Char('k'),
+                            KeyCode::Char('ㅎ') => {
+                                if key.modifiers.contains(KeyModifiers::SHIFT) {
+                                    KeyCode::Char('G')
+                                } else {
+                                    KeyCode::Char('g')
+                                }
+                            }
+                            other => other,
+                        };
+                        match mapped_code {
                             KeyCode::Char('q') => break,
                             KeyCode::Tab => {
                                 focus = match focus {
