@@ -305,46 +305,56 @@ fn render_machines(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette, c
                 let used_mb: u64 = h.gpus.iter().map(|g| g.mem_used_mb).sum();
                 let tot_mb: u64 = h.gpus.iter().map(|g| g.mem_total_mb).sum();
                 let vram_pct = ((used_mb.saturating_mul(100)) / tot_mb.max(1)).min(100) as u8;
+                let slot_tag = format!("▸{}x", h.gpus.len());
+                let idle_col = format!("idle {idle_cnt}/{}", h.gpus.len());
                 let mut spans = vec![
                     Span::styled(
                         format!("{:<9} ", h.alias),
                         Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(
-                        format!("idle:{idle_cnt}/{} ", h.gpus.len()),
-                        Style::default().fg(p.ok),
-                    ),
+                    Span::styled(format!("{slot_tag:<4}"), Style::default().fg(p.accent)),
                     Span::styled("U ", Style::default().fg(p.muted)),
                     Span::styled(
-                        format!("{} {:>2}% ", bar_string(max_u, bar_w), max_u),
+                        format!("{} {:>3}% ", bar_string(max_u, bar_w), max_u),
                         Style::default().fg(util_color(max_u, p)),
                     ),
                     Span::styled("V ", Style::default().fg(p.muted)),
                     Span::styled(
-                        format!("{} {:>2}% ", bar_string(vram_pct, bar_w), vram_pct),
+                        format!("{} ", bar_string(vram_pct, bar_w)),
                         Style::default().fg(util_color(vram_pct, p)),
                     ),
+                    Span::styled(format!("{idle_col:<10}"), Style::default().fg(p.ok)),
                 ];
                 if let Some(tc) = max_t {
                     spans.push(Span::styled(
                         format!("{tc:>2}°C"),
-                        Style::default().fg(temp_color(tc, p)),
+                        Style::default()
+                            .fg(temp_color(tc, p))
+                            .add_modifier(Modifier::BOLD),
                     ));
                 }
                 lines.push(Line::from(spans));
             } else {
-                for g in &h.gpus {
+                for (row_i, g) in h.gpus.iter().enumerate() {
                     let used_g = g.mem_used_mb as f64 / 1024.0;
                     let tot_g = g.mem_total_mb as f64 / 1024.0;
                     let vram_pct =
                         ((g.mem_used_mb.saturating_mul(100)) / g.mem_total_mb.max(1)).min(100) as u8;
                     let tag = if h.ephemeral { p.ephemeral } else { p.accent };
+                    let alias_col = if row_i == 0 {
+                        format!("{:<9} ", h.alias)
+                    } else {
+                        "          ".to_string()
+                    };
+                    let gpu_tag = if h.gpus.len() > 2 && row_i == 0 {
+                        format!("▾g{}", g.index)
+                    } else {
+                        format!("g{}", g.index)
+                    };
+                    let mem_col = format!("{used_g:>4.1}/{tot_g:.0}G");
                     let mut spans = vec![
-                        Span::styled(
-                            format!("{:<9} ", h.alias),
-                            Style::default().fg(tag).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(format!("g{} ", g.index), Style::default().fg(p.muted)),
+                        Span::styled(alias_col, Style::default().fg(tag).add_modifier(Modifier::BOLD)),
+                        Span::styled(format!("{gpu_tag:<4}"), Style::default().fg(p.muted)),
                         Span::styled("U ", Style::default().fg(p.muted)),
                         Span::styled(
                             format!("{} {:>3}% ", bar_string(g.util_pct, bar_w), g.util_pct),
@@ -355,10 +365,7 @@ fn render_machines(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette, c
                             format!("{} ", bar_string(vram_pct, bar_w)),
                             Style::default().fg(util_color(vram_pct, p)),
                         ),
-                        Span::styled(
-                            format!("{used_g:>4.1}/{tot_g:.0}G "),
-                            Style::default().fg(p.text),
-                        ),
+                        Span::styled(format!("{mem_col:<10}"), Style::default().fg(p.text)),
                     ];
                     if let Some(tc) = g.temp_c {
                         spans.push(Span::styled(
