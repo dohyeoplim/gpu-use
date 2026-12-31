@@ -373,14 +373,20 @@ pub fn probe_all_hosts(hosts: &[HostProfile]) -> (Vec<HostSnapshot>, Vec<JobEntr
     (snaps, jobs)
 }
 
-pub fn fetch_provider_costs(root: &Path, hosts: &[HostProfile]) -> HashMap<String, f64> {
-    let mut costs = HashMap::new();
+#[derive(Clone, Debug, Default)]
+pub struct ProviderBilling {
+    pub pod_costs: HashMap<String, f64>,
+    pub balances: Vec<(String, f64)>,
+}
+
+pub fn fetch_provider_billing(root: &Path, hosts: &[HostProfile]) -> ProviderBilling {
+    let mut out = ProviderBilling::default();
     if !hosts.iter().any(|h| h.ephemeral) {
-        return costs;
+        return out;
     }
     let providers_dir = root.join("scripts/providers");
     let Ok(entries) = fs::read_dir(&providers_dir) else {
-        return costs;
+        return out;
     };
     for entry in entries.flatten() {
         let p = entry.path();
@@ -395,15 +401,24 @@ pub fn fetch_provider_costs(root: &Path, hosts: &[HostProfile]) -> HashMap<Strin
         let Ok(v) = serde_json::from_slice::<Value>(&stdout) else {
             continue;
         };
+        if let Some(bal) = v.get("balance").and_then(|x| x.as_f64()) {
+            let name = v
+                .get("provider")
+                .and_then(|x| x.as_str())
+                .unwrap_or("cloud")
+                .to_string();
+            out.balances.push((name, bal));
+        }
         if let Some(pods_obj) = v.get("pods").and_then(|x| x.as_object()) {
             for (alias, rate) in pods_obj {
                 if let Some(c) = rate.as_f64() {
-                    costs.insert(alias.clone(), c);
+                    out.pod_costs.insert(alias.clone(), c);
                 }
             }
         }
     }
-    costs
+    out.balances.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 pub fn fetch_log_tail(host: &HostProfile, fname: &str, lines: usize) -> Vec<String> {
