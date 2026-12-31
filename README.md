@@ -78,7 +78,7 @@ gpu-run --host runpod -s suite --max-min 180 --nas-backup exp1 --queue jobs.txt
 
 ### Cloud GPUs (`gpu-cloud`)
 
-Providers live under `scripts/providers/` (`runpod`, `k8s`):
+Providers live under `scripts/providers/` (`runpod`, `vast`, `k8s`):
 
 ```bash
 gpu-cloud stock

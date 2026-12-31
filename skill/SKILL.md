@@ -8,7 +8,7 @@ description: >-
 
 # gpu-use
 
-Global CLI wrappers in `~/.local/bin`: `gpu-host`, `gpu-nas`, `gpu-setup`, `gpu-status`, `gpu-sync`, `gpu-run`, `gpu-logs`, `gpu-tui`, `gpu-shell`, `gpu-tunnel`, `gpu-cloud` (pluggable `--provider runpod|k8s`, with `gpu-runpod` as a backward-compatible alias).
+Global CLI wrappers in `~/.local/bin`: `gpu-host`, `gpu-nas`, `gpu-setup`, `gpu-status`, `gpu-sync`, `gpu-run`, `gpu-logs`, `gpu-tui`, `gpu-shell`, `gpu-tunnel`, `gpu-cloud` (pluggable `--provider runpod|vast|k8s`, with `gpu-runpod` as a backward-compatible alias).
 
 ## Rules
 

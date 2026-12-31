@@ -104,7 +104,7 @@ fi
 TARGET_TZ="${TARGET_TZ:-Asia/Seoul}"
 ssh "${SSH_OPTS[@]}" "root@${HOST}" "bash -lc '
   set -euo pipefail
-  export PATH=\"\$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:\$PATH\"
+  export PATH=\"/opt/conda/bin:/venv/main/bin:\$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:\$PATH\"
   missing=0
   for cmd in tmux unzip rsync rclone; do
     command -v \"\$cmd\" >/dev/null 2>&1 || missing=1
@@ -151,6 +151,7 @@ PY
     fi
   fi
   cat > $(printf '%q' "$REMOTE_PROJ")/.runpod_env <<\"EOF\"
+export PATH=/opt/conda/bin:/venv/main/bin:\$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:\$PATH
 export TZ=${TARGET_TZ}
 export PYTHONPATH=${REMOTE_PROJ}/src:${REMOTE_PROJ}
 export HF_HOME=/tmp/hf_cache

@@ -147,11 +147,18 @@ fi
 if [[ "${GPU_EPHEMERAL:-0}" == "1" ]]; then
   provider="${GPU_CLOUD_PROVIDER:-runpod}"
   slot="default"
-  if [[ "$GPU_HOST_ALIAS" == "${provider}-"* ]]; then
-    slot="${GPU_HOST_ALIAS#${provider}-}"
+  if [[ "$GPU_HOST_ALIAS" == "vast" ]]; then
+    provider="vast"
+  elif [[ "$GPU_HOST_ALIAS" == vast-* ]]; then
+    provider="vast"
+    slot="${GPU_HOST_ALIAS#vast-}"
+  elif [[ "$GPU_HOST_ALIAS" == "runpod" ]]; then
+    provider="runpod"
   elif [[ "$GPU_HOST_ALIAS" == runpod-* ]]; then
     provider="runpod"
     slot="${GPU_HOST_ALIAS#runpod-}"
+  elif [[ "$GPU_HOST_ALIAS" == "${provider}-"* ]]; then
+    slot="${GPU_HOST_ALIAS#${provider}-}"
   fi
   cloud_args=(--provider "$provider" --name "$slot" run)
   [[ "$NO_AUTO_STOP" -eq 1 ]] && cloud_args+=(--no-auto-stop)
