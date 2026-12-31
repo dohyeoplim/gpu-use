@@ -73,6 +73,9 @@ def ssh_base_cmd(h: dict, connect_timeout: int | None = None) -> list[str]:
     cmd = ["ssh"]
     if connect_timeout is not None:
         cmd += ["-o", f"ConnectTimeout={connect_timeout}", "-o", "BatchMode=yes"]
+    if h.get("ephemeral"):
+        kh = os.environ.get("RUNPOD_KNOWN_HOSTS", "/tmp/runpod_known_hosts")
+        cmd += ["-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={kh}"]
     if h["ssh_port"]:
         cmd += ["-p", str(h["ssh_port"])]
     if h["ssh_key"]:

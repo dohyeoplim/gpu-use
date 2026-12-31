@@ -70,6 +70,9 @@ gpu_load_host() {
 
 gpu_ssh() {
   local opts=()
+  if [[ "${GPU_EPHEMERAL:-0}" == "1" ]]; then
+    opts+=(-o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=${RUNPOD_KNOWN_HOSTS:-/tmp/runpod_known_hosts}")
+  fi
   if [[ -n "${GPU_SSH_PORT:-}" ]]; then
     opts+=(-p "$GPU_SSH_PORT")
   fi
@@ -89,6 +92,9 @@ gpu_ssh_remote() {
   local opts=()
   if [[ "$tty_flag" -eq 1 ]]; then
     opts+=(-t)
+  fi
+  if [[ "${GPU_EPHEMERAL:-0}" == "1" ]]; then
+    opts+=(-o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=${RUNPOD_KNOWN_HOSTS:-/tmp/runpod_known_hosts}")
   fi
   if [[ -n "${GPU_SSH_PORT:-}" ]]; then
     opts+=(-p "$GPU_SSH_PORT")
