@@ -1,14 +1,18 @@
 mod app;
 mod config;
+mod parse;
 mod poller;
+mod ssh;
 mod ui;
 
+use std::fs;
 use std::io;
 use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crossterm::cursor::Show;
 use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -18,7 +22,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
 use app::AppState;
-use config::{load_enabled_hosts, resolve_gpu_use_root, HostProfile};
+use config::{load_enabled_hosts, mux_socket_dir, resolve_gpu_use_root, HostProfile};
 use poller::{fetch_log_tail, fetch_provider_billing, probe_all_hosts, HostSnapshot, JobEntry};
 use ui::render;
 
@@ -35,6 +39,16 @@ enum BgMsg {
         fname: String,
         lines: Vec<String>,
     },
+}
+
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen, Show);
+        let _ = fs::remove_dir_all(mux_socket_dir());
+    }
 }
 
 fn now_hms() -> String {
@@ -90,11 +104,12 @@ fn main() -> io::Result<()> {
     let orig_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen, Show);
         orig_hook(info);
     }));
 
     enable_raw_mode()?;
+    let _guard = TerminalGuard;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
@@ -104,48 +119,51 @@ fn main() -> io::Result<()> {
     let mut last_status_poll = Instant::now();
     let mut last_log_poll = Instant::now();
 
-    let run_res: io::Result<()> = (|| -> io::Result<()> {
-        loop {
-            app.tick = app.tick.wrapping_add(1);
+    loop {
+        app.tick = app.tick.wrapping_add(1);
 
-            while let Ok(msg) = rx_msg.try_recv() {
-                match msg {
-                    BgMsg::Status {
-                        hosts_cfg,
-                        snaps,
-                        balances,
-                        jobs,
-                        ts,
-                    } => {
-                        if app.apply_status(hosts_cfg, snaps, balances, jobs, ts) {
-                            app.request_selected_log(&tx_log);
-                            last_log_poll = Instant::now();
-                        }
+        while let Ok(msg) = rx_msg.try_recv() {
+            match msg {
+                BgMsg::Status {
+                    hosts_cfg,
+                    snaps,
+                    balances,
+                    jobs,
+                    ts,
+                } => {
+                    if app.apply_status(hosts_cfg, snaps, balances, jobs, ts) {
+                        app.request_selected_log(&tx_log);
+                        last_log_poll = Instant::now();
                     }
-                    BgMsg::Log {
-                        host_alias,
-                        fname,
-                        lines,
-                    } => app.apply_log(&host_alias, &fname, lines),
                 }
+                BgMsg::Log {
+                    host_alias,
+                    fname,
+                    lines,
+                } => app.apply_log(&host_alias, &fname, lines),
             }
+        }
 
-            if last_status_poll.elapsed() >= Duration::from_secs(6) {
-                let _ = tx_status.send(());
-                last_status_poll = Instant::now();
-            }
-            if last_log_poll.elapsed() >= Duration::from_secs(2) {
-                app.request_selected_log(&tx_log);
-                last_log_poll = Instant::now();
-            }
+        if last_status_poll.elapsed() >= Duration::from_secs(6) {
+            let _ = tx_status.send(());
+            last_status_poll = Instant::now();
+        }
+        if last_log_poll.elapsed() >= Duration::from_secs(2) {
+            app.request_selected_log(&tx_log);
+            last_log_poll = Instant::now();
+        }
 
-            terminal.draw(|f| {
-                let view = app.view();
-                app.last_metrics = render(f, &view);
-            })?;
-            app.sync_scroll();
+        terminal.draw(|f| {
+            let view = app.view();
+            let mut jobs_state = app.jobs_state.clone();
+            app.last_metrics = render(f, &view, &mut jobs_state);
+            app.jobs_state = jobs_state;
+        })?;
+        app.sync_scroll();
 
-            if event::poll(Duration::from_millis(80))? {
+        if event::poll(Duration::from_millis(80))? {
+            let mut should_quit = false;
+            loop {
                 match event::read()? {
                     Event::Mouse(m) => {
                         if app.handle_mouse(m, &tx_log) {
@@ -153,9 +171,9 @@ fn main() -> io::Result<()> {
                         }
                     }
                     Event::Key(key) => {
-                        let (quit, reset_st, reset_log) =
-                            app.handle_key(key, &tx_status, &tx_log);
+                        let (quit, reset_st, reset_log) = app.handle_key(key, &tx_status, &tx_log);
                         if quit {
+                            should_quit = true;
                             break;
                         }
                         if reset_st {
@@ -167,17 +185,15 @@ fn main() -> io::Result<()> {
                     }
                     _ => {}
                 }
+                if !event::poll(Duration::ZERO)? {
+                    break;
+                }
+            }
+            if should_quit {
+                break;
             }
         }
-        Ok(())
-    })();
+    }
 
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        DisableMouseCapture,
-        LeaveAlternateScreen
-    )?;
-    terminal.show_cursor()?;
-    run_res
+    Ok(())
 }

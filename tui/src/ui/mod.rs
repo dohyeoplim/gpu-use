@@ -4,7 +4,7 @@ mod widgets;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, ListState, Paragraph};
 use ratatui::Frame;
 
 use crate::poller::{HostSnapshot, JobEntry, JobState};
@@ -30,7 +30,7 @@ pub struct AppView<'a> {
     pub theme: ThemeMode,
     pub expand_multi_gpu: bool,
     pub show_help: bool,
-    pub alert_msg: Option<(String, bool)>,
+    pub alert_msg: Option<(&'a str, bool)>,
     pub filter_mode: bool,
     pub filter_query: &'a str,
     pub last_refresh: &'a str,
@@ -41,20 +41,19 @@ pub struct AppView<'a> {
 pub struct RenderMetrics {
     pub max_log_scroll: u16,
     pub jobs_area: Rect,
-    pub jobs_offset: usize,
 }
 
-pub fn render(frame: &mut Frame, view: &AppView) -> RenderMetrics {
+pub fn render(frame: &mut Frame, view: &AppView, jobs_state: &mut ListState) -> RenderMetrics {
     let p = palette(view.theme);
     let area = frame.area();
     let constraints = if view.filter_mode {
         vec![
             Constraint::Length(1),
-            Constraint::Min(8),
+            Constraint::Min(4),
             Constraint::Length(1),
         ]
     } else {
-        vec![Constraint::Length(1), Constraint::Min(8)]
+        vec![Constraint::Length(1), Constraint::Min(4)]
     };
     let root = Layout::default()
         .direction(Direction::Vertical)
@@ -70,22 +69,21 @@ pub fn render(frame: &mut Frame, view: &AppView) -> RenderMetrics {
         let max_gpu_h = if view.expand_multi_gpu { 12 } else { 7 };
         let gpu_lines =
             count_machine_lines(view.hosts, view.expand_multi_gpu).clamp(2, max_gpu_h) as u16 + 2;
-        let job_lines = (view.jobs.len().clamp(3, 6) as u16) + 2;
+        let job_lines = (view.jobs.len().clamp(2, 6) as u16) + 2;
         let panes = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(gpu_lines),
-                Constraint::Length(job_lines),
-                Constraint::Min(6),
+                Constraint::Length(gpu_lines.min(root[1].height / 2)),
+                Constraint::Length(job_lines.min(root[1].height / 2)),
+                Constraint::Min(3),
             ])
             .split(root[1]);
-        render_machines(frame, panes[0], view, &p, true);
-        let jobs_offset = render_jobs(frame, panes[1], view, &p);
+        render_machines(frame, panes[0], view, &p);
+        render_jobs(frame, panes[1], view, &p, jobs_state);
         let max_log_scroll = render_logs(frame, panes[2], view, &p);
         RenderMetrics {
             max_log_scroll,
             jobs_area: panes[1],
-            jobs_offset,
         }
     } else {
         let cols = Layout::default()
@@ -97,15 +95,14 @@ pub fn render(frame: &mut Frame, view: &AppView) -> RenderMetrics {
             count_machine_lines(view.hosts, view.expand_multi_gpu).clamp(3, max_gpu_h) as u16 + 2;
         let left = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(gpu_lines), Constraint::Min(6)])
+            .constraints([Constraint::Length(gpu_lines), Constraint::Min(4)])
             .split(cols[0]);
-        render_machines(frame, left[0], view, &p, false);
-        let jobs_offset = render_jobs(frame, left[1], view, &p);
+        render_machines(frame, left[0], view, &p);
+        render_jobs(frame, left[1], view, &p, jobs_state);
         let max_log_scroll = render_logs(frame, cols[1], view, &p);
         RenderMetrics {
             max_log_scroll,
             jobs_area: left[1],
-            jobs_offset,
         }
     };
 

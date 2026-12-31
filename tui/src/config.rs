@@ -86,9 +86,8 @@ pub fn shell_quote(s: &str) -> String {
 }
 
 pub fn mux_socket_dir() -> PathBuf {
-    let dir = env::var("HOME")
-        .map(|h| PathBuf::from(h).join(".cache/gpu-use/mux"))
-        .unwrap_or_else(|_| PathBuf::from("/tmp/gpu_tui_mux"));
+    // Keep socket path short (< 104 bytes macOS sun_path limit after %C 40-char hash expansion).
+    let dir = PathBuf::from(format!("/tmp/gtui_{}", std::process::id()));
     let _ = fs::create_dir_all(&dir);
     #[cfg(unix)]
     {
@@ -173,7 +172,11 @@ pub fn load_enabled_hosts(root: &Path) -> Vec<HostProfile> {
             .and_then(|v| v.as_str())
             .unwrap_or(&alias)
             .to_string();
-        let ssh_port = t.get("ssh_port").and_then(|v| v.as_integer()).unwrap_or(0) as u16;
+        let ssh_port = t
+            .get("ssh_port")
+            .and_then(|v| v.as_integer())
+            .and_then(|v| u16::try_from(v).ok())
+            .unwrap_or(0);
         let ssh_user = t
             .get("ssh_user")
             .and_then(|v| v.as_str())
@@ -189,7 +192,11 @@ pub fn load_enabled_hosts(root: &Path) -> Vec<HostProfile> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let max_gpus = t.get("max_gpus").and_then(|v| v.as_integer()).unwrap_or(2) as usize;
+        let max_gpus = t
+            .get("max_gpus")
+            .and_then(|v| v.as_integer())
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(2);
         let ephemeral = t
             .get("ephemeral")
             .and_then(|v| v.as_bool())

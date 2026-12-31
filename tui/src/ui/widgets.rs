@@ -4,6 +4,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 
+use crate::parse::extract_progress_pin;
 use crate::poller::{HostSnapshot, JobState};
 use crate::ui::theme::{temp_color, util_color, Palette};
 use crate::ui::{AppView, FocusPane};
@@ -26,9 +27,15 @@ pub fn count_machine_lines(hosts: &[HostSnapshot], expand_multi: bool) -> usize 
     n.max(1)
 }
 
-pub fn render_machines(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette, compact: bool) {
+pub fn render_machines(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) {
     let mut lines: Vec<Line> = Vec::new();
-    let bar_w = if compact { 6 } else { 8 };
+    let bar_w = if area.width < 52 {
+        4
+    } else if area.width < 66 {
+        6
+    } else {
+        8
+    };
 
     if view.hosts.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -49,6 +56,17 @@ pub fn render_machines(frame: &mut Frame, area: Rect, view: &AppView, p: &Palett
                 ]));
                 continue;
             }
+            if h.gpus.is_empty() {
+                let tag = if h.ephemeral { p.ephemeral } else { p.accent };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{:<9} ", h.alias),
+                        Style::default().fg(tag).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("ONLINE (0 GPUs)", Style::default().fg(p.muted)),
+                ]));
+                continue;
+            }
             if h.gpus.len() > 2 && !view.expand_multi_gpu {
                 let idle_cnt = h.gpus.iter().filter(|g| g.mem_used_mb < 200).count();
                 let max_u = h.gpus.iter().map(|g| g.util_pct).max().unwrap_or(0);
@@ -58,10 +76,11 @@ pub fn render_machines(frame: &mut Frame, area: Rect, view: &AppView, p: &Palett
                 let vram_pct = ((used_mb.saturating_mul(100)) / tot_mb.max(1)).min(100) as u8;
                 let slot_tag = format!("{}x", h.gpus.len());
                 let idle_col = format!("idle {idle_cnt}/{}", h.gpus.len());
+                let tag = if h.ephemeral { p.ephemeral } else { p.accent };
                 let mut spans = vec![
                     Span::styled(
                         format!("{:<9} ", h.alias),
-                        Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+                        Style::default().fg(tag).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(format!("{slot_tag:<4}"), Style::default().fg(p.muted)),
                     Span::styled("U ", Style::default().fg(p.muted)),
@@ -83,6 +102,14 @@ pub fn render_machines(frame: &mut Frame, area: Rect, view: &AppView, p: &Palett
                             .fg(temp_color(tc, p))
                             .add_modifier(Modifier::BOLD),
                     ));
+                }
+                if let Some(cost) = h.cost_per_hr {
+                    if cost > 0.0 {
+                        spans.push(Span::styled(
+                            format!(" ${cost:.2}/h"),
+                            Style::default().fg(p.warn).add_modifier(Modifier::BOLD),
+                        ));
+                    }
                 }
                 spans.push(Span::styled(" ▸", Style::default().fg(p.accent)));
                 lines.push(Line::from(spans));
@@ -165,7 +192,13 @@ pub fn render_machines(frame: &mut Frame, area: Rect, view: &AppView, p: &Palett
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-pub fn render_jobs(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) -> usize {
+pub fn render_jobs(
+    frame: &mut Frame,
+    area: Rect,
+    view: &AppView,
+    p: &Palette,
+    state: &mut ListState,
+) {
     let inner_w = area.width.saturating_sub(4) as usize;
     let items: Vec<ListItem> = if view.jobs.is_empty() {
         vec![ListItem::new(Span::styled(
@@ -182,10 +215,23 @@ pub fn render_jobs(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) -
                     JobState::Err => ("ERR", p.err),
                     JobState::Other => ("LOG", p.muted),
                 };
-                let label = if j.session.is_empty() {
+                let raw_label = if j.session.is_empty() {
                     j.fname.as_str()
                 } else {
                     j.session.as_str()
+                };
+                let prefix_len = 4 + j.host_alias.chars().count() + 3;
+                let right_len = j
+                    .progress
+                    .as_ref()
+                    .map(|pr| pr.chars().count() + 1)
+                    .unwrap_or(0);
+                let max_lbl = inner_w.saturating_sub(prefix_len + right_len).max(4);
+                let label: String = if raw_label.chars().count() > max_lbl {
+                    let cut: String = raw_label.chars().take(max_lbl.saturating_sub(1)).collect();
+                    format!("{cut}…")
+                } else {
+                    raw_label.to_string()
                 };
                 let mut spans = vec![
                     Span::styled(
@@ -193,12 +239,13 @@ pub fn render_jobs(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) -
                         Style::default().fg(b_col).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(format!("[{}] ", j.host_alias), Style::default().fg(p.accent)),
-                    Span::styled(label.to_string(), Style::default().fg(p.text)),
+                    Span::styled(label.clone(), Style::default().fg(p.text)),
                 ];
                 if let Some(prog) = &j.progress {
-                    let left_len = 4 + j.host_alias.len() + 3 + label.chars().count();
-                    let right_len = prog.chars().count();
-                    let pad = inner_w.saturating_sub(left_len + right_len).max(1);
+                    let left_len = prefix_len + label.chars().count();
+                    let pad = inner_w
+                        .saturating_sub(left_len + prog.chars().count())
+                        .max(1);
                     spans.push(Span::raw(" ".repeat(pad)));
                     spans.push(Span::styled(
                         prog.clone(),
@@ -223,9 +270,10 @@ pub fn render_jobs(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) -
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border_col));
 
-    let mut state = ListState::default();
     if !view.jobs.is_empty() {
         state.select(Some(view.selected_job.min(view.jobs.len() - 1)));
+    } else {
+        state.select(None);
     }
 
     let list = List::new(items)
@@ -237,28 +285,7 @@ pub fn render_jobs(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) -
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("▸ ");
-    frame.render_stateful_widget(list, area, &mut state);
-    state.offset()
-}
-
-fn extract_progress_pin(lines: &[String]) -> Option<String> {
-    for l in lines.iter().rev().take(40) {
-        let trimmed = l.trim();
-        if trimmed.contains("%|") {
-            let pct_part = trimmed.split("%|").next().unwrap_or("").trim();
-            let pct = pct_part.split_whitespace().last().unwrap_or("");
-            let right = trimmed.rsplit('|').next().unwrap_or("").trim();
-            if !pct.is_empty() && !right.is_empty() {
-                return Some(format!("{pct}% {right}"));
-            }
-        }
-        if let Some(idx) = trimmed.find("[step ") {
-            if let Some(end) = trimmed[idx..].find(']') {
-                return Some(trimmed[idx + 1..idx + end].to_string());
-            }
-        }
-    }
-    None
+    frame.render_stateful_widget(list, area, state);
 }
 
 pub fn render_logs(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) -> u16 {

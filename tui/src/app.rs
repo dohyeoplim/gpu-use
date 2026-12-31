@@ -5,10 +5,14 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::widgets::ListState;
 
 use crate::config::HostProfile;
-use crate::poller::{extract_compact_progress, HostSnapshot, JobEntry, JobState};
+use crate::parse::extract_compact_progress;
+use crate::poller::{HostSnapshot, JobEntry, JobState};
 use crate::ui::{AppView, FocusPane, RenderMetrics, ThemeMode};
 
 pub struct AppState {
@@ -17,6 +21,7 @@ pub struct AppState {
     pub balances: Vec<(String, f64)>,
     pub jobs: Vec<JobEntry>,
     pub selected_job: usize,
+    pub jobs_state: ListState,
     pub log_lines: Vec<String>,
     pub log_scroll: u16,
     pub last_metrics: RenderMetrics,
@@ -41,6 +46,7 @@ impl AppState {
             balances: Vec::new(),
             jobs: Vec::new(),
             selected_job: 0,
+            jobs_state: ListState::default(),
             log_lines: vec!["Fetching live status and logs...".to_string()],
             log_scroll: 0,
             last_metrics: RenderMetrics::default(),
@@ -71,7 +77,7 @@ impl AppState {
             theme: self.theme,
             expand_multi_gpu: self.expand_multi_gpu,
             show_help: self.show_help,
-            alert_msg: self.alert_msg.clone(),
+            alert_msg: self.alert_msg.as_ref().map(|(m, e)| (m.as_str(), *e)),
             filter_mode: self.filter_mode,
             filter_query: &self.filter_query,
             last_refresh: &self.last_refresh,
@@ -106,6 +112,13 @@ impl AppState {
         self.jobs = new_jobs;
         self.last_refresh = ts;
 
+        if self.jobs.is_empty() {
+            self.selected_job = 0;
+            self.jobs_state.select(None);
+            self.log_lines = vec!["No jobs found.".to_string()];
+            return false;
+        }
+
         let changed = if let Some((ph, pf)) = prev_key {
             if let Some(pos) = self
                 .jobs
@@ -130,19 +143,20 @@ impl AppState {
             for j in new_jobs {
                 let k = (j.host_alias.clone(), j.fname.clone());
                 if matches!(self.prev_job_states.get(&k), Some(JobState::Running)) {
-                    if j.state == JobState::Ok {
-                        self.alert_msg = Some((format!("DONE {}", j.session), false));
+                    let existing_err = matches!(self.alert_msg, Some((_, true)));
+                    if j.state == JobState::Err {
+                        self.alert_msg = Some((format!("ERR {}", j.session), true));
                         let _ = io::stdout().write_all(b"\x07");
                         let _ = io::stdout().flush();
-                    } else if j.state == JobState::Err {
-                        self.alert_msg = Some((format!("ERR {}", j.session), true));
+                    } else if j.state == JobState::Ok && !existing_err {
+                        self.alert_msg = Some((format!("DONE {}", j.session), false));
                         let _ = io::stdout().write_all(b"\x07");
                         let _ = io::stdout().flush();
                     }
                 }
             }
         }
-        self.prev_job_states.clear();
+        // Retain prior states across transient host disconnects so completion alerts are not lost.
         for j in new_jobs {
             self.prev_job_states
                 .insert((j.host_alias.clone(), j.fname.clone()), j.state.clone());
@@ -211,6 +225,9 @@ impl AppState {
         m: MouseEvent,
         tx_log: &Sender<(HostProfile, String)>,
     ) -> bool {
+        if self.show_help {
+            return false;
+        }
         match m.kind {
             MouseEventKind::ScrollUp => {
                 self.scroll_log_up(3);
@@ -227,7 +244,7 @@ impl AppState {
                     && m.row > ja.y
                     && m.row < ja.y + ja.height.saturating_sub(1)
                 {
-                    let idx = self.last_metrics.jobs_offset + (m.row - ja.y - 1) as usize;
+                    let idx = self.jobs_state.offset() + (m.row - ja.y - 1) as usize;
                     return self.select_job(idx, tx_log);
                 }
                 false
@@ -236,7 +253,6 @@ impl AppState {
         }
     }
 
-    // Returns (should_quit, reset_status_timer, reset_log_timer).
     pub fn handle_key(
         &mut self,
         key: KeyEvent,
@@ -245,6 +261,9 @@ impl AppState {
     ) -> (bool, bool, bool) {
         if key.kind != KeyEventKind::Press {
             return (false, false, false);
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return (true, false, false);
         }
         if self.filter_mode {
             match key.code {
@@ -256,26 +275,31 @@ impl AppState {
                 KeyCode::Backspace => {
                     self.filter_query.pop();
                 }
-                KeyCode::Char(c) => self.filter_query.push(c),
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.filter_query.push(c);
+                }
                 _ => {}
             }
             return (false, false, false);
         }
+
+        let mapped = map_korean_key(key.code, key.modifiers);
         if self.show_help {
             if matches!(
-                key.code,
+                mapped,
                 KeyCode::Char('?') | KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')
             ) {
                 self.show_help = false;
             }
             return (false, false, false);
         }
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            return (true, false, false);
-        }
 
-        let mapped = map_korean_key(key.code, key.modifiers);
         match mapped {
+            KeyCode::Esc => {
+                if !self.filter_query.is_empty() {
+                    self.filter_query.clear();
+                }
+            }
             KeyCode::Char('?') => self.show_help = true,
             KeyCode::Char('q') => return (true, false, false),
             KeyCode::Tab => {
