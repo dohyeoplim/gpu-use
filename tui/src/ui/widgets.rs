@@ -147,18 +147,13 @@ pub fn render_machines(frame: &mut Frame, area: Rect, view: &AppView, p: &Palett
         Style::default().fg(p.text).add_modifier(Modifier::BOLD),
     )];
     if !view.balances.is_empty() {
-        let bal_text = if view.balances.len() == 1 {
-            format!("${:.2} ", view.balances[0].1)
-        } else {
-            let parts: Vec<String> = view
-                .balances
-                .iter()
-                .map(|(name, bal)| format!("{name} ${bal:.2}"))
-                .collect();
-            format!("{} ", parts.join(" · "))
-        };
+        let parts: Vec<String> = view
+            .balances
+            .iter()
+            .map(|(name, bal)| format!("{name} ${bal:.2}"))
+            .collect();
         title_spans.push(Span::styled(
-            bal_text,
+            format!("{} ", parts.join(" · ")),
             Style::default().fg(p.ok).add_modifier(Modifier::BOLD),
         ));
     }
