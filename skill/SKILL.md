@@ -8,17 +8,17 @@ description: >-
 
 # gpu-use
 
-Global CLI wrappers in `~/.local/bin`: `gpu-host`, `gpu-nas`, `gpu-setup`, `gpu-status`, `gpu-sync`, `gpu-run`, `gpu-logs`, `gpu-shell`, `gpu-tunnel`, and `gpu-runpod`.
+Global CLI wrappers in `~/.local/bin`: `gpu-host`, `gpu-nas`, `gpu-setup`, `gpu-status`, `gpu-sync`, `gpu-run`, `gpu-logs`, `gpu-tui`, `gpu-shell`, `gpu-tunnel`, and `gpu-runpod`.
 
 ## Rules
 
 1. Always run `gpu-status` (or `gpu-status --all`) before launching jobs on persistent hosts. On shared hosts, never exceed `max_gpus` across live compute processes and active `tmux` sessions, and never use a GPU occupied by another user or with `>= 200 MiB` VRAM used.
-2. Route jobs by host type: use `gpu-run` or `gpu-shell` for persistent hosts (default login shells set `CUDA_VISIBLE_DEVICES=""`), and use `gpu-runpod run` for ephemeral Runpod pods (never `gpu-run --host runpod`).
+2. Use `gpu-run` as the unified job launcher across both persistent hosts (`--host kaist`, `--host auto`) and ephemeral Runpod pods (`--host runpod`, `--host runpod-<slot>`). `gpu-run` automatically routes `ephemeral = true` hosts to `gpu-runpod run` and supports `--queue <file>` for resumable multi-step sequential runs with `[i/N]` progress reporting.
 3. On persistent/shared hosts, use isolated virtual environments only (`conda`, `uv` `.venv`, or `venv`), never install packages into system Python, and keep caches (`HF_HOME`, `TORCH_HOME`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `TRITON_CACHE_DIR`, `TMPDIR`) under `cache_root`. On ephemeral Runpod containers, `gpu-runpod up` intentionally installs non-torch dependencies into container Python (pinned to preinstalled `torch`) and caches models/packages on local NVMe (`/tmp`).
 4. Respect shared CPU and RAM limits: keep OpenMP/BLAS thread caps at the host profile default (`4` on shared servers), keep `TOKENIZERS_PARALLELISM=false`, keep DataLoader `num_workers` to `2-4` per GPU, and never pass `os.cpu_count()` to unbounded worker pools.
-5. Edit code locally on Mac and sync with `gpu-sync`, `gpu-run --sync`, or `gpu-runpod sync`. Keep datasets and checkpoints on remote disks and archive completed outputs to the NAS with `gpu-nas`, `--push-on-done`, or `gpu-runpod run --nas-backup`.
+5. Edit code locally on Mac and sync with `gpu-sync`, `gpu-run --sync`, or `gpu-runpod sync`. Keep datasets and checkpoints on remote disks and archive completed outputs to the NAS with `gpu-nas`, `--push-on-done`, or `--nas-backup`. Project-local `.gpu-use.env` can set `GPU_NAS_ROOT`, `GPU_ENV_NAME`, and `GPU_RUNPOD_EXTRA_PKGS` to avoid repeating flags.
 6. Keep host configs in standard TOML (`hosts.toml` + gitignored `hosts.local.toml`) and persistent-host run logs in JSONL (`runs.jsonl`, written by `gpu-run`).
-7. For ephemeral Runpod GPUs, always use `gpu-runpod` (direct `runpodctl` + SSH) instead of repeated Runpod MCP calls. Never provision a billable pod without running `gpu-runpod stock`, stating exact live hourly cost, and getting explicit user confirmation (`--yes`). Keep large regeneratable caches in `/tmp` (local NVMe), never archive them to NAS, and pass `--nas-backup <subpath>` on final jobs so the detached local watchdog verifies NAS archival, preserves logs, and deletes the pod even if the agent session disconnects.
+7. For ephemeral Runpod GPUs, always use `gpu-runpod` (direct `runpodctl` + SSH) instead of repeated Runpod MCP calls. Never provision a billable pod without running `gpu-runpod stock`, stating exact live hourly cost, and getting explicit user confirmation (`--yes`). Keep large regeneratable caches in `/tmp` (local NVMe), never archive them to NAS, and pass `--nas-backup <subpath>` on final jobs so the pod autonomously verifies NAS archival, archives logs, and self-deletes even if the Mac sleeps or disconnects.
 
 ## Commands
 
@@ -88,7 +88,7 @@ gpu-runpod status                                         # live balance + all p
 gpu-runpod [--name <slot>] up [--gpu "<gpu_id>"] [--dc "US-NC-2,US-NC-3"] [--disk 100] [--vol 30] \
   [--min-mbps 25] [--extra-pkgs "pkg1 pkg2"] [--setup-hook scripts/fetch.sh] --yes
 gpu-runpod [--name <slot>] sync                           # push code allowlist to target pod slot
-gpu-runpod [--name <slot>] run [--no-auto-stop] [--no-watchdog] [--max-min 180] [--nas-backup <subpath>] <session> -- <command...>
+gpu-runpod [--name <slot>] run [--no-auto-stop] [--local-watchdog] [--max-min 180] [--nas-backup <subpath>] <session> -- <command...>
 gpu-runpod [--name <slot>] logs <session> [lines]         # non-interactive GPU util + tail of run log
 gpu-runpod [--name <slot>] pull <subpath> [local_dir] [--no-nas]
 gpu-runpod [--name <slot>] finish <subpath>               # pull, archive to NAS, and delete pod slot

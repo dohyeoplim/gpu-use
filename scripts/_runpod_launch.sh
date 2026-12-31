@@ -31,6 +31,11 @@ PORT="$2"
 SESSION="$3"
 shift 3
 
+if [[ ! "$SESSION" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+  echo "Invalid session name '${SESSION}' (allowed: a-zA-Z0-9._-)." >&2
+  exit 2
+fi
+
 PROJECT_NAME="${PROJECT_NAME:-$(basename "$PWD")}"
 REMOTE_PROJ="/root/Development/${PROJECT_NAME}"
 
@@ -54,10 +59,9 @@ set -o pipefail
 cd $(printf '%q' "$REMOTE_PROJ")
 source .runpod_env
 
-# Load pod-scoped RUNPOD_POD_ID and RUNPOD_API_KEY from PID 1 environment (not inherited by non-login SSH shells).
 if [[ -r /proc/1/environ ]]; then
-  _rp_id="\$(tr '\0' '\n' < /proc/1/environ | awk -F= '\$1=="RUNPOD_POD_ID"{print \$2; exit}')"
-  _rp_key="\$(tr '\0' '\n' < /proc/1/environ | awk -F= '\$1=="RUNPOD_API_KEY"{print \$2; exit}')"
+  _rp_id="\$(tr '\0' '\n' < /proc/1/environ | awk -F= '\$1=="RUNPOD_POD_ID"{sub(/^[^=]*=/,""); print; exit}')"
+  _rp_key="\$(tr '\0' '\n' < /proc/1/environ | awk -F= '\$1=="RUNPOD_API_KEY"{sub(/^[^=]*=/,""); print; exit}')"
   [[ -n "\$_rp_id" ]] && export RUNPOD_POD_ID="\$_rp_id"
   [[ -n "\$_rp_key" ]] && export RUNPOD_API_KEY="\$_rp_key"
 fi
@@ -70,48 +74,49 @@ NAS_LOG_BASE=$(printf '%q' "$NAS_LOG_BASE")
 AUTO_STOP=$(printf '%q' "$AUTO_STOP")
 MAX_MIN=$(printf '%q' "$MAX_MIN")
 STOP_GRACE_SEC=$(printf '%q' "$STOP_GRACE_SEC")
+CMD_DISPLAY=$(printf '%q' "$QUOTED_CMD")
 
 mkdir -p /root/logs /workspace/outputs
 rm -f "\$DONE_FILE"
-ln -sfn "\$LOG_PATH" "/workspace/outputs/$(printf '%s' "$SESSION").log"
+ln -sfn "\$LOG_PATH" "/workspace/outputs/${SESSION}.log"
 
 {
   echo "============================================================"
   echo "[gpu-run] Started : \$(date -Iseconds)"
   echo "[gpu-run] Host    : runpod (\${RUNPOD_POD_ID:-unknown})"
-  echo "[gpu-run] Session : $(printf '%s' "$SESSION")"
+  echo "[gpu-run] Session : ${SESSION}"
   echo "[gpu-run] Workdir : ${REMOTE_PROJ}"
   echo "[gpu-run] MaxMin  : \${MAX_MIN}m | AutoStop: \${AUTO_STOP}"
-  echo "[gpu-run] Command : ${QUOTED_CMD}"
+  printf '[gpu-run] Command : %s\n' "\$CMD_DISPLAY"
   echo "============================================================"
 } > "\$LOG_PATH"
 
+# Keep set +e through job execution and all post-job cleanup so disk-full or tee errors never skip self-stop/delete.
 set +e
 if [[ "\$MAX_MIN" -gt 0 ]] && command -v timeout >/dev/null 2>&1; then
-  timeout --signal=TERM --kill-after=60 "\${MAX_MIN}m" bash -lc $(printf '%q' "$QUOTED_CMD") 2>&1 | tee -a "\$LOG_PATH"
+  timeout --signal=TERM --kill-after=60 "\${MAX_MIN}m" bash -c "\$CMD_DISPLAY" 2>&1 | tee -a "\$LOG_PATH"
   rc=\${PIPESTATUS[0]}
 else
-  { ${QUOTED_CMD}; } 2>&1 | tee -a "\$LOG_PATH"
+  bash -c "\$CMD_DISPLAY" 2>&1 | tee -a "\$LOG_PATH"
   rc=\${PIPESTATUS[0]}
 fi
-set -e
 
 {
   echo "============================================================"
   echo "[gpu-run] Finished: \$(date -Iseconds) | Exit code: \${rc}"
   echo "============================================================"
-} | tee -a "\$LOG_PATH"
+} | tee -a "\$LOG_PATH" || true
 
 BACKUP_OK=0
 if [[ -n "\$NAS_BACKUP" && -n "\$NAS_BASE" && "\$rc" -eq 0 ]]; then
-  echo "[auto-backup] uploading /workspace/outputs/\${NAS_BACKUP} -> \${NAS_BASE}/\${NAS_BACKUP}" | tee -a "\$LOG_PATH"
+  echo "[auto-backup] uploading /workspace/outputs/\${NAS_BACKUP} -> \${NAS_BASE}/\${NAS_BACKUP}" | tee -a "\$LOG_PATH" || true
   if command -v rclone >/dev/null 2>&1 \
      && rclone copy --exclude 'vit_cache_*.pt' "/workspace/outputs/\${NAS_BACKUP}" "\${NAS_BASE}/\${NAS_BACKUP}" >> "\$LOG_PATH" 2>&1 \
      && rclone check --size-only --exclude 'vit_cache_*.pt' "/workspace/outputs/\${NAS_BACKUP}" "\${NAS_BASE}/\${NAS_BACKUP}" >> "\$LOG_PATH" 2>&1; then
-    echo "[auto-backup] VERIFIED on NAS" | tee -a "\$LOG_PATH"
+    echo "[auto-backup] VERIFIED on NAS" | tee -a "\$LOG_PATH" || true
     BACKUP_OK=1
   else
-    echo "[auto-backup] FAILED — keeping pod volume for recovery" | tee -a "\$LOG_PATH"
+    echo "[auto-backup] FAILED — keeping pod volume for recovery" | tee -a "\$LOG_PATH" || true
     BACKUP_OK=0
   fi
 fi
@@ -120,21 +125,44 @@ if [[ -n "\$NAS_LOG_BASE" ]] && command -v rclone >/dev/null 2>&1; then
   rclone copy "\$LOG_PATH" "\$NAS_LOG_BASE" >/dev/null 2>&1 || true
 fi
 
-printf 'BACKUP_OK=%s\nEXIT_CODE=%s\n' "\$BACKUP_OK" "\$rc" > "\$DONE_FILE"
+printf 'BACKUP_OK=%s\nEXIT_CODE=%s\n' "\$BACKUP_OK" "\$rc" > "\$DONE_FILE" || true
 
-if [[ "\$AUTO_STOP" -eq 1 ]] && command -v runpodctl >/dev/null 2>&1 && [[ -n "\${RUNPOD_POD_ID:-}" ]]; then
-  if [[ -n "\${RUNPOD_API_KEY:-}" ]]; then
-    runpodctl config --apiKey "\$RUNPOD_API_KEY" >/dev/null 2>&1 || true
-  fi
-  if [[ "\$rc" -eq 0 && -n "\$NAS_BACKUP" && "\$BACKUP_OK" -eq 1 ]]; then
-    echo "[auto-cleanup] NAS verified; self-deleting pod \${RUNPOD_POD_ID} in \${STOP_GRACE_SEC}s..." | tee -a "\$LOG_PATH"
-    sleep "\$STOP_GRACE_SEC"
-    runpodctl remove pod "\$RUNPOD_POD_ID" >> "\$LOG_PATH" 2>&1 \
-      || runpodctl stop pod "\$RUNPOD_POD_ID" >> "\$LOG_PATH" 2>&1 || true
+_rp_terminate_with_retry() {
+  local mode="\$1"
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    if [[ "\$mode" == "delete" ]]; then
+      if runpodctl remove pod "\$RUNPOD_POD_ID" >> "\$LOG_PATH" 2>&1 \
+         || runpodctl pod delete "\$RUNPOD_POD_ID" >> "\$LOG_PATH" 2>&1; then
+        return 0
+      fi
+    else
+      if runpodctl stop pod "\$RUNPOD_POD_ID" >> "\$LOG_PATH" 2>&1 \
+         || runpodctl pod stop "\$RUNPOD_POD_ID" >> "\$LOG_PATH" 2>&1; then
+        return 0
+      fi
+    fi
+    sleep 15
+  done
+  return 1
+}
+
+if [[ "\$AUTO_STOP" -eq 1 ]]; then
+  if ! command -v runpodctl >/dev/null 2>&1 || [[ -z "\${RUNPOD_POD_ID:-}" ]]; then
+    echo "[auto-cleanup] WARN: runpodctl or RUNPOD_POD_ID missing; cannot self-terminate." | tee -a "\$LOG_PATH" || true
   else
-    echo "[auto-stop] self-stopping pod \${RUNPOD_POD_ID} (rc=\${rc}, backup_ok=\${BACKUP_OK}) to halt GPU billing..." | tee -a "\$LOG_PATH"
-    sleep 5
-    runpodctl stop pod "\$RUNPOD_POD_ID" >> "\$LOG_PATH" 2>&1 || true
+    if [[ -n "\${RUNPOD_API_KEY:-}" ]]; then
+      runpodctl config --apiKey "\$RUNPOD_API_KEY" >/dev/null 2>&1 || true
+    fi
+    if [[ "\$rc" -eq 0 && -n "\$NAS_BACKUP" && "\$BACKUP_OK" -eq 1 ]]; then
+      echo "[auto-cleanup] NAS verified; self-deleting pod \${RUNPOD_POD_ID} in \${STOP_GRACE_SEC}s..." | tee -a "\$LOG_PATH" || true
+      sleep "\$STOP_GRACE_SEC"
+      _rp_terminate_with_retry delete || _rp_terminate_with_retry stop || true
+    else
+      echo "[auto-stop] self-stopping pod \${RUNPOD_POD_ID} (rc=\${rc}, backup_ok=\${BACKUP_OK})..." | tee -a "\$LOG_PATH" || true
+      sleep 5
+      _rp_terminate_with_retry stop || true
+    fi
   fi
 fi
 EOF

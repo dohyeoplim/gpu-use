@@ -35,6 +35,8 @@ if [[ -n "$_CALLER_GPU_NAS_ROOT" ]]; then
   GPU_NAS_ROOT="$_CALLER_GPU_NAS_ROOT"
 fi
 export GPU_NAS_ROOT="${GPU_NAS_ROOT:-}"
+_PROJECT_GPU_ENV_NAME="${GPU_ENV_NAME:-}"
+export GPU_RUNPOD_EXTRA_PKGS="${GPU_RUNPOD_EXTRA_PKGS:-}"
 
 # Caller env var wins; otherwise let hosts.toml / hosts.local.toml defaults resolve first.
 GPU_HOST="${_CALLER_GPU_HOST:-}"
@@ -64,6 +66,9 @@ gpu_load_host() {
     fi
     if [[ -n "$_CALLER_GPU_REMOTE_ROOT" ]]; then
       GPU_REMOTE_ROOT="$_CALLER_GPU_REMOTE_ROOT"
+    fi
+    if [[ -n "$_PROJECT_GPU_ENV_NAME" ]]; then
+      GPU_ENV_NAME="$_PROJECT_GPU_ENV_NAME"
     fi
   fi
 }

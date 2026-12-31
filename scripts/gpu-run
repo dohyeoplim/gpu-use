@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run a command on a remote GPU host inside an isolated GPU-pinned tmux session.
+# Unified remote GPU job launcher for persistent servers and ephemeral Runpod pods.
 set -euo pipefail
 
 # shellcheck disable=SC1091
@@ -11,6 +11,12 @@ REQ_COUNT=1
 SYNC_DIR=""
 PROJECT_NAME=""
 PUSH_SPEC=""
+NAS_BACKUP=""
+MAX_MIN=""
+NO_AUTO_STOP=0
+LOCAL_WATCHDOG=0
+QUEUE_FILE=""
+SESSION_NAME=""
 EXPLICIT_ENV=0
 EXPLICIT_ENV_TYPE=0
 HAS_WORKDIR=0
@@ -19,16 +25,21 @@ CMD_ARGS=()
 
 usage() {
   cat <<'EOF'
-Usage: gpu-run [local options] [remote gpu-run options] -- <command...>
+Usage: gpu-run [local options] [remote options] [--queue <file> | -- <command...>]
 
 Local options:
-  --host <alias|auto>            Host alias from hosts.toml, raw SSH host, or 'auto'
+  --host <alias|auto>            Host alias (e.g. kaist, runpod, runpod-qwen3, auto)
   --min-vram <GB>                Minimum GPU VRAM in GB when using --host auto
   --sync <local_dir>             Push local_dir to remote before running and cd into it
   -p, --project <name>           Remote project folder name under ~/$GPU_REMOTE_ROOT
-  --push-on-done <src>:<nas_dst> Push remote path to NAS via rclone on exit 0
+  --queue <file>                 Run newline-separated commands sequentially with [i/N] progress
+  --push-on-done <src>:<nas_dst> Push remote path to NAS on exit 0 (persistent hosts)
+  --nas-backup <outputs_subpath> Verify NAS backup & self-delete on exit 0 (Runpod hosts)
+  --max-min <N>                  Max runtime in minutes before auto-stop (Runpod hosts)
+  --no-auto-stop                 Disable pod self-stop/delete on completion (Runpod hosts)
+  --local-watchdog               Also spawn legacy local Mac watchdog (Runpod hosts)
 
-Remote options (forwarded to ~/bin/gpu-run):
+Remote options (persistent hosts):
   -n <N>                         Auto-select N idle GPUs (default: 1; 0 = CPU-only)
   -g <ids>                       Explicitly request GPU indices (e.g. -g 6 or -g 6,7)
   -e <env_name_or_path>          Isolated env name (conda) or venv path (uv/venv)
@@ -40,9 +51,43 @@ Remote options (forwarded to ~/bin/gpu-run):
   -h, --help                     Show this help
 
 Examples:
-  gpu-run --sync . -n 1 -e ml -s eval-v1 -- python eval.py
-  gpu-run --host auto --min-vram 24 --sync . -n 1 --push-on-done outputs:runs/exp1 -- python eval.py
+  gpu-run --sync . -n 1 -s eval-v1 -- python eval.py
+  gpu-run --host runpod -s suite --max-min 180 --nas-backup exp1 --queue jobs.txt
+  gpu-run --host runpod-qwen3 -s qwen3 --nas-backup exp1/qwen3 -- python train.py
 EOF
+}
+
+build_queue_script() {
+  local qfile="$1"
+  local sess="$2"
+  python3 - "$qfile" "$sess" <<'PY'
+import shlex, sys
+qpath, sess = sys.argv[1], sys.argv[2]
+cmds = []
+with open(qpath, encoding="utf-8") as fh:
+    for raw in fh:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        cmds.append(line)
+if not cmds:
+    print("ERROR: queue file has no commands", file=sys.stderr)
+    raise SystemExit(1)
+n = len(cmds)
+print("#!/usr/bin/env bash")
+print("set -euo pipefail")
+print(f"DONE_LOG=/tmp/gpu_queue_{shlex.quote(sess)}.done")
+print('touch "$DONE_LOG"')
+for idx, cmd in enumerate(cmds, 1):
+    print(f'if grep -qx "{idx}" "$DONE_LOG" 2>/dev/null; then')
+    print(f'  echo "[{idx}/{n}] SKIP (already completed): " {shlex.quote(cmd)}')
+    print("else")
+    print(f'  echo "[{idx}/{n}] RUN: " {shlex.quote(cmd)}')
+    print(f"  {cmd}")
+    print(f'  echo "{idx}" >> "$DONE_LOG"')
+    print("fi")
+print(f'echo "[{n}/{n}] QUEUE_COMPLETE"')
+PY
 }
 
 while [[ $# -gt 0 ]]; do
@@ -51,13 +96,18 @@ while [[ $# -gt 0 ]]; do
     --min-vram) MIN_VRAM="$2"; shift 2 ;;
     --sync) SYNC_DIR="$2"; shift 2 ;;
     -p|--project) PROJECT_NAME="$2"; shift 2 ;;
+    --queue) QUEUE_FILE="$2"; shift 2 ;;
     --push-on-done) PUSH_SPEC="$2"; shift 2 ;;
+    --nas-backup) NAS_BACKUP="$2"; shift 2 ;;
+    --max-min) MAX_MIN="$2"; shift 2 ;;
+    --no-auto-stop) NO_AUTO_STOP=1; shift ;;
+    --local-watchdog) LOCAL_WATCHDOG=1; shift ;;
     -c) HAS_WORKDIR=1; REMOTE_ARGS+=(-c "$2"); shift 2 ;;
     -n) REQ_COUNT="$2"; REMOTE_ARGS+=(-n "$2"); shift 2 ;;
     -g) REMOTE_ARGS+=(-g "$2"); shift 2 ;;
     -e) EXPLICIT_ENV=1; REMOTE_ARGS+=(-e "$2"); shift 2 ;;
     --env-type) EXPLICIT_ENV_TYPE=1; REMOTE_ARGS+=(--env-type "$2"); shift 2 ;;
-    -s) REMOTE_ARGS+=(-s "$2"); shift 2 ;;
+    -s) SESSION_NAME="$2"; REMOTE_ARGS+=(-s "$2"); shift 2 ;;
     --allow-reuse|--dry-run) REMOTE_ARGS+=("$1"); shift ;;
     -h|--help) usage; exit 0 ;;
     --) shift; CMD_ARGS=("$@"); break ;;
@@ -65,8 +115,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ "${#CMD_ARGS[@]}" -eq 0 ]]; then
-  echo "[gpu-run] Error: no command specified." >&2
+if [[ -n "$QUEUE_FILE" && ! -f "$QUEUE_FILE" ]]; then
+  echo "[gpu-run] Error: queue file not found: $QUEUE_FILE" >&2
+  exit 1
+fi
+if [[ -z "$QUEUE_FILE" && "${#CMD_ARGS[@]}" -eq 0 ]]; then
+  echo "[gpu-run] Error: specify --queue <file> or -- <command...>." >&2
   usage >&2
   exit 1
 fi
@@ -77,6 +131,38 @@ if [[ "$TARGET_ALIAS" == "auto" ]]; then
 fi
 
 gpu_load_host "$TARGET_ALIAS"
+
+if [[ -z "$SESSION_NAME" ]]; then
+  SESSION_NAME="job_$(date +%H%M%S)"
+  REMOTE_ARGS+=(-s "$SESSION_NAME")
+fi
+
+if [[ -n "$QUEUE_FILE" ]]; then
+  REMOTE_QUEUE_SCRIPT="/tmp/gpu_queue_${SESSION_NAME}.sh"
+  build_queue_script "$QUEUE_FILE" "$SESSION_NAME" \
+    | gpu_ssh "$GPU_HOST" "cat > $(printf '%q' "$REMOTE_QUEUE_SCRIPT") && chmod +x $(printf '%q' "$REMOTE_QUEUE_SCRIPT")"
+  CMD_ARGS=(bash "$REMOTE_QUEUE_SCRIPT")
+fi
+
+if [[ "${GPU_EPHEMERAL:-0}" == "1" ]]; then
+  slot="default"
+  if [[ "$GPU_HOST_ALIAS" == runpod-* ]]; then
+    slot="${GPU_HOST_ALIAS#runpod-}"
+  fi
+  rp_args=(--name "$slot" run)
+  [[ "$NO_AUTO_STOP" -eq 1 ]] && rp_args+=(--no-auto-stop)
+  [[ "$LOCAL_WATCHDOG" -eq 1 ]] && rp_args+=(--local-watchdog)
+  [[ -n "$MAX_MIN" ]] && rp_args+=(--max-min "$MAX_MIN")
+  if [[ -n "$NAS_BACKUP" ]]; then
+    rp_args+=(--nas-backup "$NAS_BACKUP")
+  elif [[ -n "$PUSH_SPEC" ]]; then
+    src_sub="${PUSH_SPEC%%:*}"
+    src_sub="${src_sub#outputs/}"
+    rp_args+=(--nas-backup "$src_sub")
+  fi
+  [[ -n "$PROJECT_NAME" ]] && rp_args+=(--project "$PROJECT_NAME")
+  exec "$GPU_USE_SCRIPTS_DIR/gpu-runpod" "${rp_args[@]}" "$SESSION_NAME" -- "${CMD_ARGS[@]}"
+fi
 
 if [[ "$EXPLICIT_ENV_TYPE" -eq 0 && -n "${GPU_ENV_TYPE:-}" ]]; then
   REMOTE_ARGS+=(--env-type "$GPU_ENV_TYPE")

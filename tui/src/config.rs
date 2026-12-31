@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
@@ -24,18 +26,20 @@ impl HostProfile {
         }
     }
 
-    pub fn ssh_args(&self, timeout_sec: Option<u64>, allocate_tty: bool) -> Vec<String> {
+    pub fn ssh_args(&self, timeout_sec: Option<u64>, channel: &str) -> Vec<String> {
         let mut args = Vec::new();
-        if allocate_tty {
-            args.push("-t".to_string());
-        } else {
-            args.push("-o".to_string());
-            args.push("ControlMaster=auto".to_string());
-            args.push("-o".to_string());
-            args.push("ControlPersist=120".to_string());
-            args.push("-o".to_string());
-            args.push("ControlPath=/tmp/gpu_tui_mux_%C".to_string());
-        }
+        let mux_dir = mux_socket_dir();
+        let mux_path = mux_dir.join(format!("{channel}_%C"));
+        args.push("-o".to_string());
+        args.push("ControlMaster=auto".to_string());
+        args.push("-o".to_string());
+        args.push("ControlPersist=90".to_string());
+        args.push("-o".to_string());
+        args.push(format!("ControlPath={}", mux_path.display()));
+        args.push("-o".to_string());
+        args.push("ServerAliveInterval=5".to_string());
+        args.push("-o".to_string());
+        args.push("ServerAliveCountMax=2".to_string());
         if let Some(t) = timeout_sec {
             args.push("-o".to_string());
             args.push(format!("ConnectTimeout={t}"));
@@ -79,6 +83,18 @@ impl HostProfile {
 
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+pub fn mux_socket_dir() -> PathBuf {
+    let dir = env::var("HOME")
+        .map(|h| PathBuf::from(h).join(".cache/gpu-use/mux"))
+        .unwrap_or_else(|_| PathBuf::from("/tmp/gpu_tui_mux"));
+    let _ = fs::create_dir_all(&dir);
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
+    dir
 }
 
 fn expand_tilde(path: &str) -> String {

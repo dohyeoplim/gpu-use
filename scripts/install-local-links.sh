@@ -12,6 +12,10 @@ for tool in gpu-host gpu-nas gpu-setup gpu-status gpu-shell gpu-sync gpu-run gpu
   echo "Linked $TARGET_DIR/$tool -> $SCRIPT_DIR/$tool"
 done
 chmod +x "$SCRIPT_DIR/_hosts.py" "$SCRIPT_DIR/_runpod_bootstrap.sh" "$SCRIPT_DIR/_runpod_launch.sh" "$SCRIPT_DIR/_runpod_watchdog.sh"
+if [[ -x "$SCRIPT_DIR/../tui/target/release/gpu-tui" ]]; then
+  ln -sf "$SCRIPT_DIR/../tui/target/release/gpu-tui" "$TARGET_DIR/gpu-tui"
+  echo "Linked $TARGET_DIR/gpu-tui -> $SCRIPT_DIR/../tui/target/release/gpu-tui"
+fi
 
 case ":$PATH:" in
   *":$TARGET_DIR:"*) ;;

@@ -140,6 +140,17 @@ fn main() -> io::Result<()> {
         }
     });
 
+    let orig_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let _ = execute!(
+            io::stdout(),
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        );
+        orig_hook(info);
+    }));
+
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
@@ -327,7 +338,7 @@ fn main() -> io::Result<()> {
                                 && m.row > ja.y
                                 && m.row < ja.y + ja.height.saturating_sub(1)
                             {
-                                let idx = (m.row - ja.y - 1) as usize;
+                                let idx = last_metrics.jobs_offset + (m.row - ja.y - 1) as usize;
                                 if idx < jobs.len() && idx != selected_job {
                                     selected_job = idx;
                                     follow = true;

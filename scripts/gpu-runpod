@@ -23,6 +23,10 @@ set_pod_slot() {
     HOST_ALIAS="runpod"
     return 0
   fi
+  if [[ "$slot" == "active" ]]; then
+    echo "Slot name 'active' is reserved (use default or another name)." >&2
+    exit 2
+  fi
   if [[ ! "$slot" =~ ^[a-zA-Z0-9_-]+$ ]]; then
     echo "Invalid --name slot '${slot}' (allowed: a-zA-Z0-9_-)." >&2
     exit 2
@@ -57,7 +61,7 @@ Usage:
   gpu-runpod stock
   gpu-runpod [--name <slot>] up [--gpu "<gpu_id>"] [--dc "<dc_ids>"] [--disk 100] [--vol 30] [--min-mbps 25] [--project <name>] [--extra-pkgs "..."] [--setup-hook <script.sh>] [--yes]
   gpu-runpod [--name <slot>] sync [--project <name>]
-  gpu-runpod [--name <slot>] run [--no-auto-stop] [--no-watchdog] [--max-min 180] [--nas-backup <outputs_subpath>] [--nas-root <path>] [--project <name>] <session> -- <command...>
+  gpu-runpod [--name <slot>] run [--no-auto-stop] [--local-watchdog] [--max-min 180] [--nas-backup <outputs_subpath>] [--nas-root <path>] [--project <name>] <session> -- <command...>
   gpu-runpod [--name <slot>] logs <session> [lines]
   gpu-runpod [--name <slot>] pull <remote_outputs_subpath> [local_dir] [--no-nas] [--nas-root <path>] [--project <name>]
   gpu-runpod [--name <slot>] finish <remote_outputs_subpath> [--nas-root <path>] [--project <name>]
@@ -134,7 +138,7 @@ cmd_up() {
   local min_mbps=25
   local template_id="runpod-torch-v280"
   local proj_name="$(basename "$PWD")"
-  local extra_pkgs=""
+  local extra_pkgs="${GPU_RUNPOD_EXTRA_PKGS:-}"
   local setup_hook=""
   local confirm=0
 
@@ -431,12 +435,18 @@ cmd_status() {
   runpodctl user | python3 -c "import json,sys; u=json.load(sys.stdin); print(f'Balance: \${u.get(\"clientBalance\",0):.2f}  Spend/hr: \${u.get(\"currentSpendPerHr\",0):.2f}')"
   local pods_json
   pods_json="$(runpodctl pod list)"
-  local stale_aliases
-  stale_aliases="$(python3 - "$pods_json" "$STATE_DIR" <<'PY'
-import glob, json, os, sys
-pods = json.loads(sys.argv[1])
+  local stale_file
+  stale_file="$(mktemp /tmp/rp_stale.XXXXXX)"
+  python3 - "$pods_json" "$STATE_DIR" "$stale_file" <<'PY'
+import glob, json, os, subprocess, sys
+raw = json.loads(sys.argv[1])
+if not isinstance(raw, list):
+    print("WARN: unexpected pod list response", file=sys.stderr)
+    raise SystemExit(0)
+pods = raw
 state_dir = sys.argv[2]
-live_ids = {p.get("id", "") for p in pods}
+stale_file = sys.argv[3]
+live_ids = {p.get("id", "") for p in pods if isinstance(p, dict)}
 slot_by_id = {}
 stale = []
 for path in sorted(glob.glob(os.path.join(state_dir, "runpod_*.env"))):
@@ -448,41 +458,60 @@ for path in sorted(glob.glob(os.path.join(state_dir, "runpod_*.env"))):
             if line.startswith("POD_ID="):
                 pid = line.split("=", 1)[1].strip().strip("'\"")
     if pid and pid not in live_ids:
-        os.remove(path)
-        stale.append("runpod" if slot == "default" else f"runpod-{slot}")
+        # Confirm 404 via pod get before pruning so transient API glitches never drop live state.
+        chk = subprocess.run(["runpodctl", "pod", "get", pid], capture_output=True, text=True)
+        err_l = (chk.stderr + chk.stdout).lower()
+        if chk.returncode != 0 and ("not_found" in err_l or "not found" in err_l or "404" in err_l):
+            os.remove(path)
+            stale.append("runpod" if slot == "default" else f"runpod-{slot}")
     elif pid:
         slot_by_id[pid] = slot
 if not pods:
-    print("Active pods: 0", file=sys.stderr)
+    print("Active pods: 0")
 else:
     for p in pods:
         pid = p.get("id", "")
         slot = slot_by_id.get(pid, "-")
         dc = (p.get("machine") or {}).get("dataCenterId", "")
-        print(f"Pod {pid} | slot={slot} | {p.get('name')} | {p.get('desiredStatus')} | ${p.get('costPerHr', 0):.2f}/hr | dc={dc}", file=sys.stderr)
-for a in stale:
-    print(a)
+        print(f"Pod {pid} | slot={slot} | {p.get('name')} | {p.get('desiredStatus')} | ${p.get('costPerHr', 0):.2f}/hr | dc={dc}")
+with open(stale_file, "w", encoding="utf-8") as fh:
+    for a in stale:
+        fh.write(a + "\n")
 PY
-)"
-  if [[ -n "$stale_aliases" ]] && command -v gpu-host >/dev/null 2>&1; then
+  if [[ -s "$stale_file" ]] && command -v gpu-host >/dev/null 2>&1; then
     while IFS= read -r alias_name; do
       [[ -n "$alias_name" ]] && gpu-host set "$alias_name" --disable >/dev/null 2>&1 || true
-    done <<< "$stale_aliases"
+    done < "$stale_file"
   fi
+  rm -f "$stale_file"
 }
 
 _delete_single_slot() {
   load_state
   stop_pod_watchdog "$POD_ID"
-  runpodctl pod delete "$POD_ID" || echo "Note: pod ${POD_ID} may already be deleted." >&2
-  if [[ -n "${POD_IP:-}" && -n "${POD_PORT:-}" ]]; then
-    ssh-keygen -R "[${POD_IP}]:${POD_PORT}" -f "$KNOWN_HOSTS_FILE" >/dev/null 2>&1 || true
+  local del_ok=0
+  if runpodctl pod delete "$POD_ID"; then
+    del_ok=1
+  else
+    local chk_out
+    chk_out="$(runpodctl pod get "$POD_ID" 2>&1 || true)"
+    if grep -qiE 'not_found|not found|404' <<< "$chk_out"; then
+      del_ok=1
+    else
+      echo "ERROR: failed to delete pod ${POD_ID} (kept ${STATE_FILE} for retry)." >&2
+      return 1
+    fi
   fi
-  if command -v gpu-host >/dev/null 2>&1; then
-    gpu-host set "$HOST_ALIAS" --disable >/dev/null || true
+  if [[ "$del_ok" -eq 1 ]]; then
+    if [[ -n "${POD_IP:-}" && -n "${POD_PORT:-}" ]]; then
+      ssh-keygen -R "[${POD_IP}]:${POD_PORT}" -f "$KNOWN_HOSTS_FILE" >/dev/null 2>&1 || true
+    fi
+    if command -v gpu-host >/dev/null 2>&1; then
+      gpu-host set "$HOST_ALIAS" --disable >/dev/null || true
+    fi
+    rm -f "$STATE_FILE"
+    echo "Deleted pod ${POD_ID} (slot=${POD_SLOT}, alias=${HOST_ALIAS})"
   fi
-  rm -f "$STATE_FILE"
-  echo "Deleted pod ${POD_ID} (slot=${POD_SLOT}, alias=${HOST_ALIAS})"
 }
 
 cmd_down() {

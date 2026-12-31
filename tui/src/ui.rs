@@ -116,6 +116,7 @@ pub struct AppView<'a> {
 pub struct RenderMetrics {
     pub max_log_scroll: u16,
     pub jobs_area: Rect,
+    pub jobs_offset: usize,
 }
 
 fn temp_color(temp_c: u8, p: &Palette) -> Color {
@@ -174,11 +175,12 @@ pub fn render(frame: &mut Frame, view: &AppView) -> RenderMetrics {
             ])
             .split(root[1]);
         render_machines(frame, panes[0], view, &p, true);
-        render_jobs(frame, panes[1], view, &p);
+        let jobs_offset = render_jobs(frame, panes[1], view, &p);
         let max_log_scroll = render_logs(frame, panes[2], view, &p);
         RenderMetrics {
             max_log_scroll,
             jobs_area: panes[1],
+            jobs_offset,
         }
     } else {
         let cols = Layout::default()
@@ -192,11 +194,12 @@ pub fn render(frame: &mut Frame, view: &AppView) -> RenderMetrics {
             .constraints([Constraint::Length(gpu_lines), Constraint::Min(6)])
             .split(cols[0]);
         render_machines(frame, left[0], view, &p, false);
-        render_jobs(frame, left[1], view, &p);
+        let jobs_offset = render_jobs(frame, left[1], view, &p);
         let max_log_scroll = render_logs(frame, cols[1], view, &p);
         RenderMetrics {
             max_log_scroll,
             jobs_area: left[1],
+            jobs_offset,
         }
     }
 }
@@ -396,7 +399,7 @@ fn render_machines(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette, c
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn render_jobs(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) {
+fn render_jobs(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) -> usize {
     let inner_w = area.width.saturating_sub(4) as usize;
     let items: Vec<ListItem> = if view.jobs.is_empty() {
         vec![ListItem::new(Span::styled(
@@ -469,6 +472,7 @@ fn render_jobs(frame: &mut Frame, area: Rect, view: &AppView, p: &Palette) {
         )
         .highlight_symbol("▸ ");
     frame.render_stateful_widget(list, area, &mut state);
+    state.offset()
 }
 
 fn extract_progress_pin(lines: &[String]) -> Option<String> {
